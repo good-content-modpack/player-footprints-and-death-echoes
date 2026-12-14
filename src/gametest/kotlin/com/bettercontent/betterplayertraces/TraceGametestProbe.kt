@@ -52,6 +52,18 @@ object TraceGametestProbe {
         committed: (com.bettercontent.betterplayertraces.domain.TraceAnnotation?) -> Unit,
     ) {
         var outcome: NoteMutationResult? = null
+        // GameTestServer can advance thousands of ticks per second. Yield a
+        // millisecond to the independent disk worker between unsuccessful polls.
+        // Keep the original shared 180-tick budget and cap elapsed time at 20 TPS.
+        val started = System.nanoTime()
+        fun nextTick(action: () -> Unit) {
+            helper.runAfterDelay(1L) {
+                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L)
+                helper.assertTrue(System.nanoTime() - started <= 9_000_000_000L,
+                    "note admission and publication exceeded nine seconds")
+                action()
+            }
+        }
         fun poll(remaining: Int) {
             try {
                 storage.tickFlush()
@@ -61,7 +73,7 @@ object TraceGametestProbe {
                     is NoteMutationResult.Rejected -> helper.assertTrue(false, "note publication rejected: ${result.reason}")
                     else -> {
                         helper.assertTrue(remaining > 0, "note publication did not complete: $result")
-                        helper.runAfterDelay(1L) { poll(remaining - 1) }
+                        nextTick { poll(remaining - 1) }
                     }
                 }
             } catch (failure: Throwable) { storage.close(); throw failure }
@@ -75,7 +87,7 @@ object TraceGametestProbe {
                     || initial == NoteMutationResult.Rejected(NoteRejectReason.STORAGE_CAPACITY)
                     || initial == NoteMutationResult.Rejected(NoteRejectReason.BUSY)) {
                     helper.assertTrue(remaining > 0, "archive did not become readable")
-                    helper.runAfterDelay(1L) { attempt(remaining - 1) }
+                    nextTick { attempt(remaining - 1) }
                 } else {
                     helper.assertTrue(initial is NoteMutationResult.Pending, "note admission failed: $initial")
                     poll(remaining)
