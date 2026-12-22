@@ -24,6 +24,12 @@ object TracesClientState {
     private var traceTileMode = false
     private var traceGeneration = Long.MIN_VALUE
     private var traceDimension = ""
+    private class CampaignCache(val route: com.bettercontent.betterplayertraces.network.CampaignApproach,
+                                val login: Long, val window: Long) {
+        val decals = CampaignDecal.build(route, login, window)
+    }
+    private var campaign: CampaignCache? = null
+    internal fun campaignDecals(dimension: String) = if (dimension == traceDimension) campaign?.decals.orEmpty() else emptyList()
     private val annotations = mutableListOf<VisibleAnnotationDto>()
     private val guidanceRoutes = mutableListOf<GuidanceRouteDto>()
     private var guidanceSnapshot: List<GuidanceRouteDto> = emptyList()
@@ -114,6 +120,7 @@ object TracesClientState {
             observationEpoch++
         }
         subscriptionConfirmedAt = nowMillis
+        if (dimension != traceDimension) campaign = null
         traceDimension = dimension
         sessionLoginGameTime = loginGameTime
         traceTileMode = true
@@ -212,6 +219,7 @@ object TracesClientState {
         traceTileMode = false
         traceGeneration = Long.MIN_VALUE
         traceDimension = ""
+        campaign = null
         requestedAnnotationEchoes.clear()
         annotationEchoes.clear()
         decodedDeathEchoes.clear()
@@ -226,6 +234,11 @@ object TracesClientState {
     }
 
     fun acceptNetworkPayload(payload: com.bettercontent.betterplayertraces.network.TraceQueryResponsePacket) {
+        campaign = payload.campaignApproach?.let { approach ->
+            val window = com.bettercontent.betterplayertraces.config.TracesConfig.client.recencyWindowMinutes.get() * 1200L
+            campaign?.takeIf { it.login == payload.loginGameTime && it.window == window && it.route == approach }
+                ?: CampaignCache(approach, payload.loginGameTime, window)
+        }
         if (traces != payload.traces) {
             traces.clear()
             traces.addAll(payload.traces)

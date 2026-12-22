@@ -71,6 +71,7 @@ data class TraceQueryResponsePacket(
     val subscriptionGeneration: Long = 0L,
     val dimension: String = "",
     val loginGameTime: Long = 0L,
+    val campaignApproach: CampaignApproach? = null,
 ) {
     fun encode(buf: FriendlyByteBuf) {
         require(traces.size <= MAX_RESPONSE_RECORDS && annotations.size <= MAX_RESPONSE_RECORDS) { "trace response exceeds protocol limits" }
@@ -145,6 +146,8 @@ data class TraceQueryResponsePacket(
         buf.writeVarLong(subscriptionGeneration)
         buf.writeUtf(dimension, 256)
         buf.writeVarLong(loginGameTime)
+        buf.writeBoolean(campaignApproach != null)
+        campaignApproach?.encode(buf)
     }
 
     companion object {
@@ -261,6 +264,7 @@ data class TraceQueryResponsePacket(
             return TraceQueryResponsePacket(
                 traces, annotations, routes, guidanceTotal, guidanceTruncated, pools, echoes,
                 generation, dimension, loginGameTime,
+                if (buf.readBoolean()) CampaignApproach.decode(buf) else null,
             )
         }
     }

@@ -124,7 +124,8 @@ object TracesClientRenderer {
         val bloodPools = TracesClientState.visibleBloodPools()
         val deathEchoes = TracesClientState.visibleDeathEchoes()
         val noteEchoes = TracesClientState.playingAnnotationEchoes(player.position(), nowMillis, traceSightVisible = true)
-        if (footprintData.cells.isEmpty() && annotations.isEmpty() && guidance.isEmpty() && bloodPools.isEmpty() && deathEchoes.isEmpty() && noteEchoes.isEmpty()) return
+        val campaign = TracesClientState.campaignDecals(level.dimension().location().toString())
+        if (campaign.isEmpty() && footprintData.cells.isEmpty() && annotations.isEmpty() && guidance.isEmpty() && bloodPools.isEmpty() && deathEchoes.isEmpty() && noteEchoes.isEmpty()) return
 
         val pose = event.poseStack
         pose.pushPose()
@@ -167,6 +168,21 @@ object TracesClientRenderer {
                 }
             }
             TracesRenderTypes.traceTypes.forEach(buffer::endBatch)
+            // Separate, last footprint batch: keep terrain depth testing, never sort behind player marks.
+            if (campaign.isNotEmpty()) {
+                val consumer = buffer.getBuffer(TracesRenderTypes.footprints)
+                val alpha = TraceSightOverlayModel.scaledAlpha(CampaignDecal.ALPHA, traceVisibility)
+                for (mark in campaign) {
+                    val feet = mark.feet
+                    if (camera.position.distanceToSqr(feet.x + 0.5, feet.y.toDouble(), feet.z + 0.5) > distance * distance ||
+                        !event.frustum.isVisible(mark.bounds) || !level.chunkSource.hasChunk(feet.x shr 4, feet.z shr 4)) continue
+                    val support = feet.below()
+                    val state = level.getBlockState(support)
+                    if (!state.fluidState.isEmpty || !state.isFaceSturdy(level, support, net.minecraft.core.Direction.UP)) continue
+                    for (quad in mark.quads) emitQuad(consumer, pose.last().pose(), quad, alpha, mark.color, FULL_BRIGHT)
+                }
+                buffer.endBatch(TracesRenderTypes.footprints)
+            }
             annotations.forEach { annotation ->
                 val pos = BlockPos(annotation.x, annotation.y, annotation.z)
                 if (!visible(pos, camera, event, distance)) return@forEach

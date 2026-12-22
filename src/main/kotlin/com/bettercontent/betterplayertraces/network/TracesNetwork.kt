@@ -27,7 +27,7 @@ internal fun nextTraceTileWireRevision(lastSent: Long?, previousStorageRevision:
 
 object TracesNetwork {
     private val logger = LogUtils.getLogger()
-    internal const val PROTOCOL = "better_player_traces_v11"
+    internal const val PROTOCOL = "better_player_traces_v12"
     private val streamer by lazy {
         TraceServerStream(
             send = { player, packet -> channel.send(PacketDistributor.PLAYER.with { player }, packet) },
@@ -115,6 +115,7 @@ object TracesNetwork {
                 subscriptionGeneration = subscription.generation,
                 dimension = dimension,
                 loginGameTime = subscription.loginGameTime,
+                campaignApproach = com.bettercontent.betterplayertraces.server.CampaignTraces.query(sender, pos, blockRadius),
             )
             if (java.lang.Boolean.getBoolean("traces.visualValidation")) {
                 logger.debug(

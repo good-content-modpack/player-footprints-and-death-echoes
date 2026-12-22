@@ -10,13 +10,20 @@ object TraceRecencyPalette {
     const val AFTER_RGB = 0xFFB347
 
     fun color(createdAt: Long, loginGameTime: Long, windowTicks: Long = DEFAULT_WINDOW_TICKS): Int {
+        return gradient(createdAt, loginGameTime, windowTicks, BEFORE_RGB, LOGIN_RGB, AFTER_RGB)
+    }
+
+    internal fun campaign(createdAt: Long, loginGameTime: Long, windowTicks: Long) =
+        gradient(createdAt, loginGameTime, windowTicks, 0xD71445, 0xFF2525, 0xFF631E)
+
+    private fun gradient(createdAt: Long, loginGameTime: Long, windowTicks: Long, before: Int, login: Int, after: Int): Int {
         val window = windowTicks.coerceAtLeast(1L)
         return if (createdAt <= loginGameTime) {
             val amount = ((createdAt - (loginGameTime - window)).toDouble() / window).coerceIn(0.0, 1.0)
-            interpolate(BEFORE_RGB, LOGIN_RGB, amount)
+            interpolate(before, login, amount)
         } else {
             val amount = ((createdAt - loginGameTime).toDouble() / window).coerceIn(0.0, 1.0)
-            interpolate(LOGIN_RGB, AFTER_RGB, amount)
+            interpolate(login, after, amount)
         }
     }
 

@@ -12,6 +12,8 @@ object TracesConfig {
     val clientSpec: ForgeConfigSpec = clientBuilder.build()
 
     class Common(builder: ForgeConfigSpec.Builder) {
+        val campaignApproaches = builder.comment("Record and show each participant's latest virtual pillager approach in Trace Sight.")
+            .define("campaignApproaches", true)
         val saveQueueMax = builder.defineInRange("saveQueueMax", 64, 1, 4096)
         val saveQueueBytes = builder.comment("Provisional server-wide queued archive/reservation bytes; not performance-qualified.")
             .defineInRange("saveQueueBytes", 128 * 1024 * 1024, 16 * 1024 * 1024, 512 * 1024 * 1024)

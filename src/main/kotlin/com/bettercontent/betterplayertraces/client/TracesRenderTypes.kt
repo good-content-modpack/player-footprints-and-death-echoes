@@ -9,7 +9,7 @@ object TracesRenderTypes {
     private val whiteTexture = ResourceLocation.fromNamespaceAndPath("minecraft", "textures/misc/white.png")
     private val bloodPoolTexture = ResourceLocation.fromNamespaceAndPath("better_player_traces", "textures/effect/blood_pool.png")
 
-    val footprints: RenderType = RenderType.entityTranslucent(footprintTexture)
+    val footprints: RenderType = FootprintRenderType.decal(footprintTexture)
     private val arrival: RenderType = RenderType.entityTranslucent(
         ResourceLocation.fromNamespaceAndPath("better_player_traces", "textures/effect/icon_pin.png"),
     )
