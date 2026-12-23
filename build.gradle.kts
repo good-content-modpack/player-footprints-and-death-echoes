@@ -43,7 +43,7 @@ fun betterContentJar(repository: String, artifact: String): java.io.File {
     val directory = providers.environmentVariable("BC_CUSTOM_MOD_JAR_DIR").orNull
     require(directory == null || directory.isNotBlank()) { "BC_CUSTOM_MOD_JAR_DIR must not be blank" }
     val jar = if (directory == null) file("../$repository/build/libs/$artifact") else file(directory).resolve(artifact)
-    require(jar.isFile) { "Missing Better Content provider $artifact at $jar; build $repository first or set BC_CUSTOM_MOD_JAR_DIR" }
+    require(jar.isFile) { "Missing Good Content provider $artifact at $jar; build $repository first or set BC_CUSTOM_MOD_JAR_DIR" }
     return jar
 }
 
