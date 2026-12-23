@@ -1,4 +1,4 @@
-# Better Player Traces — playtest qualification (source inventory, not a pass)
+# Player Footprints & Death Echoes — playtest qualification (source inventory, not a pass)
 
 **Status:** authoring-only inventory for the friends' Lineage world. No test, build, native launch, pack check or player session was run for this document. Build-69 is the selected candidate *reference*, not evidence that this checkout or its unbuilt edits are present in that distribution. Confirm the candidate's staged JAR/hash and provider pair against the pack manifest before attributing behavior to it. The friends' shared-world playtest has not begun.
 

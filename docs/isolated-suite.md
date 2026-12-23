@@ -1,4 +1,4 @@
-# Better Player Traces — isolated v4 qualification suite
+# Player Footprints & Death Echoes — isolated v4 qualification suite
 
 **Status:** source-only test additions and evidence interfaces are authored against unreleased v4. Guarded main/test/GameTest **source compilation** succeeded; its frozen-input receipts are under `build/qualification/compile/`. No tests, Minecraft launch, two-client run, process-fault experiment, benchmark or full-pack test has been authorized or performed. The friends' Lineage world has not started. `docs/playtest-qualification.md` is a preserved preexisting inventory; it is not evidence of qualification. No v3/v4 migration is promised.
 
