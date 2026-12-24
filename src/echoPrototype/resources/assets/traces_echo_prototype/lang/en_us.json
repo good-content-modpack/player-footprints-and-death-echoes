@@ -1,7 +1,7 @@
 {
-  "key.categories.better_player_traces_echo_prototype": "Traces Echo Prototype",
-  "key.better_player_traces_echo_prototype.quark_wave": "Trigger Quark Wave",
-  "key.better_player_traces_echo_prototype.synthetic": "Toggle Synthetic PlayerAnimator Bend",
-  "key.better_player_traces_echo_prototype.duration": "Cycle Echo Recording Duration",
-  "key.better_player_traces_echo_prototype.record": "Record / Cancel Echo"
+  "key.categories.footprints_and_death_echoes_echo_prototype": "Traces Echo Prototype",
+  "key.footprints_and_death_echoes_echo_prototype.quark_wave": "Trigger Quark Wave",
+  "key.footprints_and_death_echoes_echo_prototype.synthetic": "Toggle Synthetic PlayerAnimator Bend",
+  "key.footprints_and_death_echoes_echo_prototype.duration": "Cycle Echo Recording Duration",
+  "key.footprints_and_death_echoes_echo_prototype.record": "Record / Cancel Echo"
 }

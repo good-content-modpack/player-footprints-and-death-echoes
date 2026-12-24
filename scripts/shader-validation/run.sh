@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../better-content-modpack}"
+PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../good-content-modpack}"
 DEPS="$ROOT/build/shader-compat/deps"
 RUN="$ROOT/build/visual-run"
 SHADER_NAME="ComplementaryReimagined_r5.8.1.zip"

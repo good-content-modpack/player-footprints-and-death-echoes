@@ -14,11 +14,11 @@ val observationRunDir = providers.gradleProperty("tracesRunDir").orNull
 val echoPrototypeEnabled = providers.gradleProperty("tracesModCacheDir").isPresent
 
 base {
-    archivesName.set("better-player-traces")
+    archivesName.set("player-footprints-and-death-echoes")
 }
 
 version = "0.1.0"
-group = "com.bettercontent"
+group = "com.goodcontent"
 
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(17))
 
@@ -47,7 +47,7 @@ fun betterContentJar(repository: String, artifact: String): java.io.File {
     return jar
 }
 
-val gameplayNoticesJar = files(betterContentJar("better-gameplay-notices", "better-gameplay-notices-1.0.1.jar"))
+val gameplayNoticesJar = files(betterContentJar("hud-notification-library", "hud-notification-library-1.0.1.jar"))
 
 dependencies {
     minecraft("net.minecraftforge:forge:${minecraftVersion}-${forgeVersion}")
@@ -133,7 +133,7 @@ minecraft {
             property("forge.logging.markers", "REGISTRIES")
             property("forge.logging.console.level", "debug")
             mods {
-                create("better_player_traces") {
+                create("footprints_and_death_echoes") {
                     source(sourceSets["main"])
                     source(sourceSets["test"])
                 }
@@ -150,7 +150,7 @@ minecraft {
             property("mixin.env.refMapRemappingFile", project.file("build/createSrgToMcp/output.srg").absolutePath)
             property("forge.logging.console.level", "info")
             mods {
-                create("better_player_traces_echo_prototype") {
+                create("footprints_and_death_echoes_echo_prototype") {
                     source(sourceSets["echoPrototype"])
                 }
             }
@@ -166,7 +166,7 @@ minecraft {
             property("forge.logging.markers", "REGISTRIES")
             property("forge.logging.console.level", "debug")
             mods {
-                create("better_player_traces") {
+                create("footprints_and_death_echoes") {
                     source(sourceSets["main"])
                     source(sourceSets["test"])
                 }
@@ -176,11 +176,11 @@ minecraft {
         create("gameTestServer") {
             workingDirectory(nativeRunDirectory)
             args("--nogui")
-            property("forge.enabledGameTestNamespaces", "better_player_traces")
+            property("forge.enabledGameTestNamespaces", "footprints_and_death_echoes")
             property("forge.logging.markers", "REGISTRIES")
             property("forge.logging.console.level", "debug")
             mods {
-                create("better_player_traces") {
+                create("footprints_and_death_echoes") {
                     source(sourceSets["main"])
                     source(sourceSets["gametest"])
                 }
@@ -298,7 +298,7 @@ val stageRuntimeJar by tasks.registering(Copy::class) {
     dependsOn(tasks.named("reobfJar"))
     from(layout.buildDirectory.file("reobfJar/output.jar"))
     into(layout.buildDirectory.dir("libs"))
-    rename { "better-player-traces-$version.jar" }
+    rename { "player-footprints-and-death-echoes-$version.jar" }
 }
 
 tasks.named("assemble") {

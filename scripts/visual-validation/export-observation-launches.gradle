@@ -31,7 +31,7 @@ gradle.projectsEvaluated {
                 assert command.contains('-Xmx2G') : 'missing native memory bound'
                 assert command.any { it.contains('java.lang.invoke=cpw.mods.securejarhandler') } : 'missing Forge module opens'
                 def environment = launch.environment.collectEntries { key, value -> [(key.toString()): value.toString()] }
-                assert environment['MOD_CLASSES']?.contains('better_player_traces') : 'missing Forge source-set bindings'
+                assert environment['MOD_CLASSES']?.contains('footprints_and_death_echoes') : 'missing Forge source-set bindings'
                 specs[name] = [command: command, cwd: launch.workingDir.absolutePath, environment: environment]
             }
             if (project.providers.gradleProperty('tracesTwoClients').orNull == 'true') {

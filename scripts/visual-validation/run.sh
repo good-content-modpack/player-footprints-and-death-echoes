@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../better-content-modpack}"
+PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../good-content-modpack}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$ROOT/build/visual-validation/$RUN_ID"
 HELPER="$ROOT/build/visual-helper"

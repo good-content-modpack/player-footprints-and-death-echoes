@@ -6,4 +6,4 @@ pluginManagement {
     }
 }
 
-rootProject.name = "better-player-traces"
+rootProject.name = "player-footprints-and-death-echoes"

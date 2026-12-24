@@ -109,7 +109,7 @@ def freeze(args):
     directory.mkdir(parents=True, exist_ok=False)
     try:
         receipt = {
-            "schema": "better-player-traces-input-v1", "runId": run_id, "createdUtc": utc(),
+            "schema": "player-footprints-and-death-echoes-input-v1", "runId": run_id, "createdUtc": utc(),
             "tier": args.tier, "status": "FROZEN_UNRUN", "approved": False,
             "suiteManifest": digest(SUITE), "source": candidate(ROOT), "baselines": baselines,
             "provider": {"path": str(provider), "sha256": digest(provider)},
@@ -147,7 +147,7 @@ def verdict(args):
     if not args.approval_reference:
         raise ValueError("record the human's explicit approval reference for the actual execution tier")
     atomic_new_json(directory / "verdict.json", {
-        "schema": "better-player-traces-verdict-v1", "runId": frozen["runId"],
+        "schema": "player-footprints-and-death-echoes-verdict-v1", "runId": frozen["runId"],
         "tier": frozen["tier"], "createdUtc": utc(), "status": args.status,
         "approvalReference": args.approval_reference,
         "operatorReviewed": args.reviewed, "evidence": evidence,
@@ -162,7 +162,7 @@ def main():
     first = commands.add_parser("freeze", help="create immutable input inventory WITHOUT running a tier")
     first.add_argument("--tier", required=True, choices=list(json.loads(SUITE.read_text())["tiers"]))
     first.add_argument("--task-graph", required=True, type=Path, help="previously audited Gradle task graph file")
-    first.add_argument("--provider", type=Path, default=ROOT.parent / "better-gameplay-notices/build/libs/better-gameplay-notices-1.0.1.jar")
+    first.add_argument("--provider", type=Path, default=ROOT.parent / "hud-notification-library/build/libs/hud-notification-library-1.0.1.jar")
     first.add_argument("--old-source", type=Path)
     first.add_argument("--no-traces", type=Path)
     first.add_argument("--config", type=Path, action="append", default=[])

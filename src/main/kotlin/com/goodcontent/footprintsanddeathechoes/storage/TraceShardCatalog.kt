@@ -1,0 +1,9 @@
+package com.goodcontent.footprintsanddeathechoes.storage
+
+import com.goodcontent.footprintsanddeathechoes.util.TraceShardId
+
+/** Server-owned publication catalog survives LRU eviction; the archive is the rebuild source. */
+internal class TraceShardCatalog : MutableSet<TraceShardId> by linkedSetOf<TraceShardId>() {
+    fun published(id: TraceShardId) { add(id) }
+    fun candidates(live: Collection<TraceShardId>): Set<TraceShardId> = this.toSet() + live
+}

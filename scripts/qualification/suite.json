@@ -1,5 +1,5 @@
 {
-  "schema": "better-player-traces-isolated-suite-v1",
+  "schema": "player-footprints-and-death-echoes-isolated-suite-v1",
   "source": "unreleased v4; not a pack or friends-world test",
   "tiers": {
     "source-compile": {"approval": "audited compile-only scope", "requires": ["main-source", "unit-test-source", "gametest-source", "no-test-or-archive-task"]},
