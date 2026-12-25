@@ -27,9 +27,6 @@ object TracesClientKeyBindings {
     @SubscribeEvent
     @JvmStatic
     fun onRegisterOverlays(event: RegisterGuiOverlaysEvent) {
-        event.registerBelowAll("trace_sight") { _, graphics, _, width, height ->
-            TraceSightOverlayRenderer.render(graphics, width, height)
-        }
         event.registerAboveAll("trace_owner") { _, graphics, _, width, height ->
             TraceObservations.render(graphics, width, height)
         }

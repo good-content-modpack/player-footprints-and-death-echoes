@@ -1,7 +1,6 @@
 package com.goodcontent.footprintsanddeathechoes.client
 
 import kotlin.math.abs
-import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -31,25 +30,6 @@ data class TraceSightOverlayTransition(
 object TraceSightOverlayModel {
     const val FADE_IN_MILLIS = 200L
     const val FADE_OUT_MILLIS = 150L
-    const val CENTER_DIM_ALPHA = 0.06f
-    const val VIGNETTE_OUTER_ALPHA = 0.32f
-    const val VIGNETTE_BANDS = 12
-    const val VIGNETTE_FRACTION = 0.16
-    const val MIN_VIGNETTE_SPAN = 36
-    const val MAX_VIGNETTE_SPAN = 112
-    const val VIGNETTE_RGB = 0x080A0C
-
-    fun vignetteSpan(width: Int, height: Int): Int {
-        val shorter = min(width.coerceAtLeast(1), height.coerceAtLeast(1))
-        return (shorter * VIGNETTE_FRACTION).roundToInt()
-            .coerceIn(MIN_VIGNETTE_SPAN.coerceAtMost(shorter / 2), MAX_VIGNETTE_SPAN.coerceAtMost(shorter / 2))
-    }
-
-    fun vignetteAlpha(band: Int): Float {
-        require(band in 0 until VIGNETTE_BANDS) { "vignette band is out of range" }
-        val remaining = 1f - band.toFloat() / (VIGNETTE_BANDS - 1).toFloat()
-        return VIGNETTE_OUTER_ALPHA * remaining * remaining
-    }
 
     fun alphaByte(maxAlpha: Float, visibility: Float): Int =
         (scaledAlpha(maxAlpha, visibility) * 255f).roundToInt().coerceIn(0, 255)

@@ -146,16 +146,16 @@ class TraceCoreTest {
     }
 
     @Test
-    fun traceSightOverlayStyleIsBoundedAndFallsTowardCenter() {
-        assertEquals(58, TraceSightOverlayModel.vignetteSpan(640, 360))
-        assertEquals(112, TraceSightOverlayModel.vignetteSpan(1_280, 720))
-        val alphas = (0 until TraceSightOverlayModel.VIGNETTE_BANDS).map(TraceSightOverlayModel::vignetteAlpha)
-        assertEquals(TraceSightOverlayModel.VIGNETTE_OUTER_ALPHA, alphas.first(), 0.0001f)
-        assertEquals(0f, alphas.last(), 0.0001f)
-        assertTrue(alphas.zipWithNext().all { (outer, inner) -> outer >= inner })
-        assertEquals(0, TraceSightOverlayModel.alphaByte(TraceSightOverlayModel.CENTER_DIM_ALPHA, 0f))
-        assertEquals(15, TraceSightOverlayModel.alphaByte(TraceSightOverlayModel.CENTER_DIM_ALPHA, 1f))
-        assertEquals(82, TraceSightOverlayModel.alphaByte(TraceSightOverlayModel.VIGNETTE_OUTER_ALPHA, 1f))
+    fun traceSightFadesMarksWithoutAScreenLayer() {
+        val client = java.io.File("src/main/kotlin/com/goodcontent/footprintsanddeathechoes/client")
+        val handlers = client.resolve("TracesClientHandlers.kt").readText()
+        assertTrue(!handlers.contains("\"trace_sight\""))
+        assertTrue(handlers.contains("message.traces.enabled") && handlers.contains("message.traces.disabled"))
+        val fade = client.resolve("TraceSightOverlayRenderer.kt").readText()
+        assertTrue(!fade.contains("GuiGraphics") && !fade.contains("RenderSystem"))
+        assertEquals(0x123456, TraceSightOverlayModel.argb(0x123456, 1f, 0f))
+        assertEquals(0x80123456.toInt(), TraceSightOverlayModel.argb(0x123456, 1f, 0.5f))
+        assertEquals(0xff123456.toInt(), TraceSightOverlayModel.argb(0x123456, 1f, 1f))
         assertEquals(0.25f, TraceSightOverlayModel.scaledAlpha(0.5f, 0.5f), 0.0001f)
         assertEquals(0f, TraceSightOverlayModel.scaledAlpha(0.5f, 0f), 0.0001f)
         assertEquals(0.5f, TraceSightOverlayModel.scaledAlpha(0.5f, 1f), 0.0001f)
