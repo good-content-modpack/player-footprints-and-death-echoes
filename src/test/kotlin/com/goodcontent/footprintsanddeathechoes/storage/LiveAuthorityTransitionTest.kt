@@ -210,7 +210,34 @@ class LiveAuthorityTransitionTest {
         val unexpected = old.snapshot().first.apply { setArchiveRevision(5) }
         assertEquals(NoteRecoveryDecision.CONFLICT, classifyNoteRecovery(
             ShardRead.Present(unexpected), note, request, 4, previouslyPublished = true))
+        // A receipt alone does not prove that this exact publication won; stale or
+        // newer heads must not acknowledge the mutation or permit another write.
+        for (head in listOf(2L, 5L)) {
+            val conflictingReceipt = old.snapshot().first.apply { noteReceipts[note] = request; setArchiveRevision(head) }
+            assertEquals(NoteRecoveryDecision.CONFLICT, classifyNoteRecovery(
+                ShardRead.Present(conflictingReceipt), note, request, 4, previouslyPublished = true))
+        }
+        val sameHeadWrongReceipt = old.snapshot().first.apply { noteReceipts[note] = UUID.randomUUID(); setArchiveRevision(4) }
+        assertEquals(NoteRecoveryDecision.CONFLICT, classifyNoteRecovery(
+            ShardRead.Present(sameHeadWrongReceipt), note, request, 4, previouslyPublished = true))
         assertFalse(canReopenAdmission(1, 0, 0, 0, 0, 0, true))
         assertTrue(canReopenAdmission(0, 0, 0, 0, 0, 0, true))
+    }
+
+    @Test fun interruptedDrainContinuesAndRestoresTheInterruptFlag() {
+        var steps = 0
+        try {
+            Thread.currentThread().interrupt()
+            assertTrue(drainArchiveBeforeShutdown(5, now = { steps.toLong() }, pause = {
+                throw InterruptedException("interrupted while awaiting the archive owner")
+            }) {
+                assertFalse(Thread.currentThread().isInterrupted)
+                ++steps == 3
+            })
+            assertEquals(3, steps)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
     }
 }

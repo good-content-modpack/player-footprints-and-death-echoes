@@ -24,11 +24,20 @@ class AnnotationUpdateIndex : SavedData() {
 
     companion object {
         private const val KEY = "footprints_and_death_echoes_annotation_updates"
-        fun get(level: ServerLevel): AnnotationUpdateIndex = level.dataStorage.computeIfAbsent(::load, ::AnnotationUpdateIndex, KEY)
+        fun get(level: ServerLevel): AnnotationUpdateIndex = TraceSavedDataAuthority.get(level, KEY, ::load, ::AnnotationUpdateIndex)
         fun load(tag: CompoundTag): AnnotationUpdateIndex = AnnotationUpdateIndex().also { index ->
-            if (tag.getInt("schema") == 1) tag.getList("entries", Tag.TAG_COMPOUND.toInt()).forEach { raw ->
-                val entry = raw as CompoundTag
-                if (entry.hasUUID("id") && entry.getLong("time") >= 0) index.updated[entry.getUUID("id")] = entry.getLong("time")
+            require(tag.contains("schema", Tag.TAG_INT.toInt()) && tag.getInt("schema") == 1) {
+                "Unsupported Traces annotation update history schema"
+            }
+            val entries = tag.get("entries") as? ListTag ?: throw IllegalArgumentException("Missing annotation update history")
+            entries.forEachIndexed { position, raw ->
+                val entry = raw as? CompoundTag ?: throw IllegalArgumentException("Invalid annotation update record $position")
+                require(entry.hasUUID("id") && entry.contains("time", Tag.TAG_LONG.toInt()) && entry.getLong("time") >= 0) {
+                    "Invalid annotation update record $position"
+                }
+                require(index.updated.putIfAbsent(entry.getUUID("id"), entry.getLong("time")) == null) {
+                    "Duplicate annotation update record $position"
+                }
             }
         }
     }

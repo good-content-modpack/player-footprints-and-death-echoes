@@ -5,7 +5,10 @@ import com.goodcontent.footprintsanddeathechoes.logic.AnnotationService
 import com.goodcontent.footprintsanddeathechoes.logic.CaptureService
 import com.goodcontent.footprintsanddeathechoes.logic.ErosionService
 import com.goodcontent.footprintsanddeathechoes.logic.GuidanceService
+import com.goodcontent.footprintsanddeathechoes.domain.validWorldPoint
+import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
+import com.goodcontent.footprintsanddeathechoes.storage.drainArchiveBeforeShutdown
 import com.goodcontent.footprintsanddeathechoes.storage.StorageOutageFrontier
 import com.goodcontent.footprintsanddeathechoes.storage.StorageOutageStatus
 import net.minecraft.core.BlockPos
@@ -30,7 +33,6 @@ import com.goodcontent.footprintsanddeathechoes.network.DeathCaptureRequestPacke
 import com.goodcontent.footprintsanddeathechoes.network.DeathEchoSubmitPacket
 import com.goodcontent.footprintsanddeathechoes.network.TracesNetwork
 import com.goodcontent.footprintsanddeathechoes.storage.DeathTraceSavedData
-import net.minecraft.world.phys.shapes.CollisionContext
 import net.minecraft.resources.ResourceKey
 import net.minecraft.world.level.Level
 import com.goodcontent.footprintsanddeathechoes.logic.TraceSupportResolver
@@ -46,6 +48,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private val tickCounter = AtomicInteger()
     private val capturedCounter = java.util.concurrent.atomic.AtomicLong()
     private val pendingDeathCaptures = ConcurrentHashMap<UUID, PendingDeathCapture>()
+    private val reportedDeathStoreOutages = mutableSetOf<String>()
     private val lastPlayerLocations = ConcurrentHashMap<UUID, PlayerLocation>()
     /** One immutable archive I/O worker for every dimension in this server. */
     private val archiveIo = com.goodcontent.footprintsanddeathechoes.storage.TraceIoCoordinator { TracesConfig.common.saveQueueBytes.get().toLong() }
@@ -95,7 +98,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
             if (guidanceVisits <= 0) break
         }
         if (tick % 20 == 0) {
-            pendingDeathCaptures.entries.removeIf { it.value.expiresAtServerTick < server.tickCount }
+            pendingDeathCaptures.entries.removeIf { it.value.expired(server.tickCount) }
         }
     }
 
@@ -122,6 +125,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
     fun capturedCount(): Long = capturedCounter.get()
 
     fun preparePlayerCaptureFixture(level: ServerLevel, player: ServerPlayer) {
+        check(TraceVisualFixtureGuard.allows(level)) { "Capture preparation requires an owned disposable visual fixture" }
         buildVisualScene(level)
         val min = BlockPos(-20, level.minBuildHeight, -24)
         val max = BlockPos(20, level.maxBuildHeight - 1, 24)
@@ -193,34 +197,35 @@ class TraceServerRuntime(val server: MinecraftServer) {
 
     fun onPlayerLogout(player: ServerPlayer) {
         addLifecycleMarker(player.serverLevel(), player, TraceKind.DEPARTURE, player.position(), player.yRot)
-        lastPlayerLocations.remove(player.uuid)
+        val prior = lastPlayerLocations.remove(player.uuid)
         pendingDeathCaptures.entries.removeIf { it.value.playerId == player.uuid }
-        capture(player.serverLevel()).onDimensionTeleport(player)
-        guidanceServices[levelKey(player.serverLevel())]?.clearProgress(player)
+        clearPlayerTransition(player, prior?.dimension)
     }
 
     fun onPlayerRespawn(player: ServerPlayer) {
+        clearPlayerTransition(player, lastPlayerLocations[player.uuid]?.dimension)
         addLifecycleMarker(player.serverLevel(), player, TraceKind.ARRIVAL, player.position(), player.yRot)
         remember(player)
-        capture(player.serverLevel()).onDimensionTeleport(player)
-        guidanceServices[levelKey(player.serverLevel())]?.clearProgress(player)
     }
 
     fun onPlayerChangedDimension(player: ServerPlayer, from: ResourceKey<Level>) {
         val prior = lastPlayerLocations[player.uuid]
+        val source = from.location().toString()
+        clearPlayerTransition(player, source, prior?.dimension)
         val oldLevel = server.getLevel(from)
-        if (oldLevel != null && prior?.dimension == from.location().toString()) {
+        if (oldLevel != null && prior?.dimension == source) {
             addLifecycleMarker(oldLevel, player, TraceKind.DEPARTURE, prior.position, prior.yaw)
-            capture(oldLevel).onDimensionTeleport(player)
-            guidanceServices[levelKey(oldLevel)]?.clearProgress(player)
         }
         addLifecycleMarker(player.serverLevel(), player, TraceKind.ARRIVAL, player.position(), player.yRot)
-        capture(player.serverLevel()).onDimensionTeleport(player)
-        guidanceServices[levelKey(player.serverLevel())]?.clearProgress(player)
         remember(player)
     }
 
-    fun onSupportRemoved(level: ServerLevel, blockPos: BlockPos): Int = storage(level).removeBySupport(blockPos)
+    private fun clearPlayerTransition(player: ServerPlayer, vararg previousKeys: String?) {
+        (previousKeys.filterNotNull() + levelKey(player.serverLevel())).distinct().forEach { key ->
+            captureServices[key]?.onDimensionTeleport(player)
+            guidanceServices[key]?.clearProgress(player)
+        }
+    }
 
     private fun remember(player: ServerPlayer) {
         lastPlayerLocations[player.uuid] = PlayerLocation(
@@ -237,8 +242,10 @@ class TraceServerRuntime(val server: MinecraftServer) {
         position: Vec3,
         yaw: Float,
     ) {
+        if (!validWorldPoint(position.x, position.y, position.z)) return
         val surface = TraceSupportResolver.resolve(level, position, LIFECYCLE_SUPPORT_DEPTH)
         val rendered = surface?.position ?: position.add(0.0, 0.012, 0.0)
+        if (!validWorldPoint(rendered.x, rendered.y, rendered.z)) return
         val sequence = UUID.randomUUID()
         if (!storage(level).addFootTrace(
             FootTrace(
@@ -268,10 +275,15 @@ class TraceServerRuntime(val server: MinecraftServer) {
     fun onPlayerDeath(player: ServerPlayer, cause: String) {
         val level = player.serverLevel()
         val death = player.position()
+        pendingDeathCaptures.entries.removeIf { it.value.playerId == player.uuid }
+        if (!validWorldPoint(death.x, death.y, death.z) || level.gameTime < 0) return
         val levelId = level.dimension().location().toString()
         val echoPosition = death
         val echoCreatedAt = level.gameTime
-        val poolPosition = bloodPoolPosition(level, death)
+        val poolPosition = TraceSupportResolver.resolve(level, death, LIFECYCLE_SUPPORT_DEPTH)?.position
+            ?: death.add(0.0, 0.012, 0.0)
+        if (!validWorldPoint(poolPosition.x, poolPosition.y, poolPosition.z)) return
+        val data = availableDeathTraces(level) ?: return
         val pool = BloodPoolRecord(
             id = UUID.randomUUID(),
             ownerId = player.uuid,
@@ -282,10 +294,8 @@ class TraceServerRuntime(val server: MinecraftServer) {
             createdAt = level.gameTime,
             cause = cause.take(64),
         )
-        val data = DeathTraceSavedData.get(level)
         data.addPool(pool, config.maxBloodPools.get())
 
-        pendingDeathCaptures.entries.removeIf { it.value.playerId == player.uuid }
         val nonce = UUID.randomUUID()
         pendingDeathCaptures[nonce] = PendingDeathCapture(
             playerId = player.uuid,
@@ -293,7 +303,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
             bloodPoolId = pool.id,
             echoPosition = echoPosition,
             createdAt = echoCreatedAt,
-            expiresAtServerTick = server.tickCount + DEATH_CAPTURE_TIMEOUT_TICKS,
+            captureTick = server.tickCount,
         )
         TracesNetwork.requestDeathEcho(
             player,
@@ -306,10 +316,10 @@ class TraceServerRuntime(val server: MinecraftServer) {
     }
 
     fun acceptDeathEcho(player: ServerPlayer, packet: DeathEchoSubmitPacket): DeathEchoRecord {
-        val pending = pendingDeathCaptures.remove(packet.nonce)
+        val pending = pendingDeathCaptures[packet.nonce]
             ?: throw IllegalArgumentException("death echo request is absent or expired")
         require(pending.playerId == player.uuid) { "death echo request belongs to another player" }
-        require(server.tickCount <= pending.expiresAtServerTick) { "death echo request expired" }
+        require(!pending.expired(server.tickCount)) { "death echo request expired" }
         val clip = DeathEchoValidation.decodeSubmission(packet.encodedClip)
         val level = server.allLevels.firstOrNull { it.dimension().location().toString() == pending.dimension }
             ?: throw IllegalStateException("death echo dimension is no longer loaded")
@@ -324,7 +334,9 @@ class TraceServerRuntime(val server: MinecraftServer) {
             createdAt = pending.createdAt,
             encodedClip = packet.encodedClip.copyOf(),
         )
-        DeathTraceSavedData.get(level).addEcho(echo, config.maxDeathEchoes.get(), config.maxDeathEchoesPerPlayer.get())
+        val data = deathTraces(level)
+        require(pendingDeathCaptures.remove(packet.nonce, pending)) { "death echo request was already consumed" }
+        data.addEcho(echo, config.maxDeathEchoes.get(), config.maxDeathEchoesPerPlayer.get())
         log.info(
             "TRACES_DEATH_ECHO_ACCEPTED player={} echo={} frames={} bytes={} dimension={}",
             player.scoreboardName, echo.id, clip.frames.size, echo.encodedClip.size, pending.dimension,
@@ -334,6 +346,16 @@ class TraceServerRuntime(val server: MinecraftServer) {
 
     fun deathTraces(level: ServerLevel): DeathTraceSavedData = DeathTraceSavedData.get(level)
 
+    internal fun availableDeathTraces(level: ServerLevel): DeathTraceSavedData? {
+        val key = levelKey(level)
+        return try {
+            deathTraces(level).also { reportedDeathStoreOutages.remove(key) }
+        } catch (error: TraceReadUnavailableException) {
+            if (reportedDeathStoreOutages.add(key)) log.warn("Death-trace store in {} is unavailable and will not be overwritten: {}", key, error.message)
+            null
+        }
+    }
+
     fun prepareDeathTraceView(level: ServerLevel, player: ServerPlayer) {
         val latest = DeathTraceSavedData.get(level).poolsWithin(
             -30_000_001.0, 30_000_001.0, -30_000_001.0, 30_000_001.0,
@@ -342,23 +364,8 @@ class TraceServerRuntime(val server: MinecraftServer) {
         log.info("TRACES_DEATH_VIEW pool={} camera={},{},{} yaw=0 pitch=25", latest.id, latest.x, latest.y + 0.02, latest.z - 8.0)
     }
 
-    private fun bloodPoolPosition(level: ServerLevel, death: Vec3): Vec3 {
-        val x = kotlin.math.floor(death.x).toInt()
-        val z = kotlin.math.floor(death.z).toInt()
-        val startY = kotlin.math.floor(death.y).toInt().coerceIn(level.minBuildHeight, level.maxBuildHeight - 1)
-        for (y in startY downTo maxOf(level.minBuildHeight, startY - 8)) {
-            val support = BlockPos(x, y - 1, z)
-            val state = level.getBlockState(support)
-            val shape = state.getCollisionShape(level, support, CollisionContext.empty())
-            if (!shape.isEmpty) {
-                val top = shape.max(net.minecraft.core.Direction.Axis.Y)
-                return Vec3(death.x, support.y + top + 0.012, death.z)
-            }
-        }
-        return death.add(0.0, 0.012, 0.0)
-    }
-
     fun seedVisualFixture(level: ServerLevel, player: ServerPlayer) {
+        check(TraceVisualFixtureGuard.allows(level)) { "Visual seeding requires an owned disposable visual fixture" }
         val store = storage(level)
         val fixtureAuthor = UUID.nameUUIDFromBytes("traces-visual-author-v11".toByteArray())
         val fixtureAnnotationId = UUID.nameUUIDFromBytes("traces-visual-disconnected-v10".toByteArray())
@@ -587,9 +594,8 @@ class TraceServerRuntime(val server: MinecraftServer) {
         val active = storages.values.toList()
         active.forEach { it.stopAdmission() }
         val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30)
-        while (System.nanoTime() < deadline) {
-            if (active.map { it.drainShutdownStep() }.all { it }) break
-            try { Thread.sleep(20) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
+        if (!drainArchiveBeforeShutdown(deadline) { active.map { it.drainShutdownStep() }.all { it } }) {
+            log.error("Timed out submitting Traces dirty authority before shutdown")
         }
         val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis((deadline - System.nanoTime()).coerceAtLeast(0L))
         if (!archiveIo.shutdown(remaining)) log.error("Timed out draining shared Traces archive I/O; unresolved authority remains pinned")
@@ -602,8 +608,10 @@ class TraceServerRuntime(val server: MinecraftServer) {
         val bloodPoolId: UUID,
         val echoPosition: Vec3,
         val createdAt: Long,
-        val expiresAtServerTick: Int,
-    )
+        val captureTick: Int,
+    ) {
+        fun expired(now: Int): Boolean = (now - captureTick).toUInt() > DEATH_CAPTURE_TIMEOUT_TICKS.toUInt()
+    }
 
     private data class PlayerLocation(
         val dimension: String,

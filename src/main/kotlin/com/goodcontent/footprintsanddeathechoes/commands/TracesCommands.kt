@@ -129,7 +129,7 @@ object TracesCommands {
                 )
                 .then(
                     Commands.literal("dev")
-                        .requires { it.hasPermission(2) || com.goodcontent.footprintsanddeathechoes.config.TracesConfig.common.devVisualFixture.get() || java.lang.Boolean.getBoolean("traces.visualValidation") }
+                        .requires { com.goodcontent.footprintsanddeathechoes.server.TraceVisualFixtureGuard.allows(it.level) }
                         .then(
                             Commands.literal("preparecapture")
                                 .executes { ctx ->

@@ -20,6 +20,10 @@ internal fun annotationStorageBytes(note: TraceAnnotation): Long =
     76L + modifiedUtfSize(note.id.toString()) + modifiedUtfSize(note.text) + modifiedUtfSize(note.icon) +
         modifiedUtfSize(note.team.id) + (note.encodedEcho?.size ?: 0).toLong()
 
+internal fun requireErosionFactor(factor: Double) {
+    require(factor in 0.0..1.0) { "erosion factor must be finite and between zero and one" }
+}
+
 class TraceShardState {
     internal val footTraces: TraceRecordSet = TraceRecordSet()
     /** Incrementally maintained encoded-record admission estimate; never walk history per capture. */
@@ -70,7 +74,8 @@ class TraceShardState {
         copy.footTraces.addAll(footTraces)
         copy.estimatedFootBytes = estimatedFootBytes
         copy.estimatedNoteBytes = estimatedNoteBytes
-        copy.annotations.addAll(annotations.map { it.copy() })
+        // Annotation positions are immutable and echo bytes are defensively copied at ingress/egress.
+        copy.annotations.addAll(annotations)
         copy.seenStates.addAll(seenStates)
         copy.noteReceipts.putAll(noteReceipts)
         copy.footTraces.forEach(copy::indexTrace)
@@ -283,7 +288,7 @@ class TraceShardState {
 
     @Synchronized
     fun updateWeakness(position: BlockPos, factor: Double) {
-        require(factor.isFinite() && factor >= 0.0) { "erosion factor must be finite and non-negative" }
+        requireErosionFactor(factor)
         val candidates = tracesInTiles(position.offset(-9, 0, -9), position.offset(9, 0, 9))
         val changedTiles = mutableSetOf<TraceTileId>()
         var erased = false
@@ -313,7 +318,7 @@ class TraceShardState {
 
     @Synchronized
     fun updateTraceWeakness(traceId: java.util.UUID, factor: Double): Boolean {
-        require(factor.isFinite() && factor >= 0.0) { "erosion factor must be finite and non-negative" }
+        requireErosionFactor(factor)
         val trace = footTraces.byId(traceId)?.takeIf { it.surviving } ?: return false
         val next = trace.strength * factor.toFloat()
         if (next <= 0.04f) {

@@ -104,23 +104,10 @@ object TracesClientState {
     fun beginTraceSubscription(generation: Long, dimension: String, loginGameTime: Long, nowMillis: Long = net.minecraft.Util.getMillis()): Boolean {
         if (generation < traceGeneration || (generation == traceGeneration && dimension != traceDimension)) return false
         if (generation > traceGeneration) {
-            pendingTraceTiles.clear()
-            pendingTraceRecords = 0
-            staleTraceTiles.clear()
-            requestedAnnotationEchoes.clear()
-            if (traceGeneration != Long.MIN_VALUE) {
-                traceTiles.clear()
-                flattenedTraces = emptyList()
-                flattenedDirty = true
-                lastPayloadTraceCount = 0
-                FootprintRenderCache.clear()
-                footprintPayloadRevision++
-            }
+            clearScopedTraceData()
             traceGeneration = generation
-            observationEpoch++
         }
         subscriptionConfirmedAt = nowMillis
-        if (dimension != traceDimension) campaign = null
         traceDimension = dimension
         sessionLoginGameTime = loginGameTime
         traceTileMode = true
@@ -205,6 +192,19 @@ object TracesClientState {
     }
 
     fun clearTraceTiles() {
+        clearScopedTraceData()
+        traceGeneration = Long.MIN_VALUE
+    }
+
+    // Portals can change the client level before the first packet for its new subscription.
+    // Drop the old contents immediately but retain its generation watermark until logout.
+    fun invalidateOtherDimension(dimension: String): Boolean {
+        if (traceDimension.isEmpty() || traceDimension == dimension) return false
+        clearScopedTraceData()
+        return true
+    }
+
+    private fun clearScopedTraceData() {
         observationEpoch++
         subscriptionConfirmedAt = Long.MIN_VALUE
         hasResponse = false
@@ -217,23 +217,31 @@ object TracesClientState {
         flattenedTraces = emptyList()
         flattenedDirty = true
         traceTileMode = false
-        traceGeneration = Long.MIN_VALUE
         traceDimension = ""
         campaign = null
         requestedAnnotationEchoes.clear()
         annotationEchoes.clear()
+        activeAnnotationEchoes.clear()
+        annotationPlayback.retain(emptySet())
+        playbackSawOverlay = false
+        locallyAcknowledged.clear()
         decodedDeathEchoes.clear()
+        bloodPools.clear()
+        deathEchoes.clear()
         annotations.clear()
         guidanceRoutes.clear()
         guidanceSnapshot = emptyList()
         guidancePayloadRevision++
         sessionLoginGameTime = 0L
         lastPayloadTraceCount = 0
+        lastPayloadAnnotationCount = 0
+        lastUnseenAnnotationCount = 0
         footprintPayloadRevision++
         FootprintRenderCache.clear()
     }
 
     fun acceptNetworkPayload(payload: com.goodcontent.footprintsanddeathechoes.network.TraceQueryResponsePacket) {
+        if (!traceTileMode || payload.subscriptionGeneration != traceGeneration || payload.dimension != traceDimension) return
         campaign = payload.campaignApproach?.let { approach ->
             val window = com.goodcontent.footprintsanddeathechoes.config.TracesConfig.client.recencyWindowMinutes.get() * 1200L
             campaign?.takeIf { it.login == payload.loginGameTime && it.window == window && it.route == approach }
@@ -394,13 +402,14 @@ object TracesClientState {
     }
 
     fun acknowledgeViewed(annotation: VisibleAnnotationDto) {
+        if (!traceTileMode || !hasResponse || annotations.none { it.id == annotation.id && it.revision == annotation.revision }) return
         val key = annotation.id to annotation.revision
         if (!locallyAcknowledged.add(key)) return
         if (guidanceRoutes.removeIf { it.targetAnnotationId == annotation.id && it.targetRevision == annotation.revision }) {
             guidanceSnapshot = guidanceRoutes.toList()
             guidancePayloadRevision++
         }
-        TracesNetwork.acknowledgeAnnotations(listOf(annotation))
+        TracesNetwork.acknowledgeAnnotations(traceGeneration, traceDimension, listOf(annotation))
     }
 }
 

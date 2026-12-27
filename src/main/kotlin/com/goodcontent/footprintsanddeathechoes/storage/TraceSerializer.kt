@@ -6,6 +6,7 @@ import com.goodcontent.footprintsanddeathechoes.domain.TraceKind
 import com.goodcontent.footprintsanddeathechoes.domain.TraceSupport
 import com.goodcontent.footprintsanddeathechoes.domain.TraceAnnotation
 import com.goodcontent.footprintsanddeathechoes.domain.TraceTeam
+import com.goodcontent.footprintsanddeathechoes.domain.validWorldPoint
 import net.minecraft.core.BlockPos
 import net.minecraft.resources.ResourceLocation
 import java.io.ByteArrayInputStream
@@ -15,7 +16,9 @@ import java.io.DataOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.channels.FileChannel
@@ -54,35 +57,26 @@ object TraceSerializer {
 
     class UnsupportedShardVersionException(message: String) : IllegalArgumentException(message)
 
+    @Synchronized
     fun read(path: Path): TraceShardState {
-        if (!Files.exists(path) && !TraceArchive.hasManifest(path)) return TraceShardState()
         if (TraceArchive.hasManifest(path)) {
-            try {
-                val snapshot = TraceArchive.readLatest(path)
-                val state = parse(snapshot.payload, path)
-                state.setArchiveRevision(snapshot.revision)
-                return state
-            } catch (error: Exception) {
-                log.warn("Segmented trace archive recovery failed for {}: {}", path, error.toString())
-                if (!Files.exists(path)) return TraceShardState()
-                // A retained v3 shard is a migration/recovery source; never discard it
-                // when both manifests are unavailable or corrupt.
-            }
+            val snapshot = TraceArchive.readLatest(path)
+            val live = snapshot.payload.size >= 6 &&
+                (ByteBuffer.wrap(snapshot.payload).getShort(4).toInt() and 0xffff) == LIVE_MAJOR
+            return parse(snapshot.payload, path, liveOnly = live).also { it.setArchiveRevision(snapshot.revision) }
         }
-        if (Files.size(path) > MAX_SHARD_BYTES) {
-            log.warn("Rejecting oversized shard {} ({} bytes)", path, Files.size(path))
-            quarantineCorrupt(path)
-            return recoverBackup(path) ?: TraceShardState()
-        }
+        if (!TraceArchive.regularFileExists(path)) return recoverBackup(path) ?: TraceShardState()
         return try {
-            parse(Files.readAllBytes(path), path)
+            parse(readFlatBytes(path), path)
         } catch (unsupported: UnsupportedShardVersionException) {
-            log.warn("Refusing unsupported shard {}: {}", path, unsupported.message)
             throw unsupported
-        } catch (error: Exception) {
+        } catch (error: IllegalArgumentException) {
             log.warn("Failed parsing shard {}: {}", path, error.toString())
-            quarantineCorrupt(path)
-            recoverBackup(path) ?: TraceShardState()
+            // If a backup is present but cannot be recovered, keep both files for retry.
+            recoverBackup(path, primaryCorrupt = true) ?: run {
+                quarantineCorrupt(path)
+                TraceShardState()
+            }
         }
     }
 
@@ -94,25 +88,24 @@ object TraceSerializer {
         }
 
         val bodyLen = all.size - FOOTER_BYTES
-        val body = all.copyOfRange(0, bodyLen)
-
         val footer = ByteBuffer.wrap(all)
         val footerOffset = all.size - FOOTER_BYTES
         val footerCount = footer.getInt(footerOffset)
         val expectedCrc = footer.getLong(footerOffset + 4)
         try {
-            val crc = CRC32().also { it.update(body) }
+            // A future save need not use this version's CRC/footer layout. Never
+            // classify an identified unsupported schema as corrupt based on our layout.
+            if (footer.getInt(0) == MAGIC) requireSupportedMajor(footer.getShort(MAGIC_BYTES).toInt() and 0xffff, liveOnly)
+            val crc = CRC32().also { it.update(all, 0, bodyLen) }
             if (footerCount < 0 || footerCount > MAX_FOOT_TRACES + MAX_ANNOTATIONS + MAX_SEEN_STATES || expectedCrc != crc.value) {
                 throw IllegalArgumentException("CRC mismatch: footerCount=$footerCount expectedCrc=$expectedCrc actualCrc=${crc.value}")
             }
 
-            DataInputStream(ByteArrayInputStream(body)).use { input ->
+            DataInputStream(ByteArrayInputStream(all, 0, bodyLen)).use { input ->
                 if (input.readInt() != MAGIC) throw IllegalArgumentException("unexpected magic")
                 val major = input.readUnsignedShort()
                 val minor = input.readUnsignedShort()
-                if ((liveOnly && major != LIVE_MAJOR) || (!liveOnly && major != MAJOR && major != MIGRATABLE_MAJOR)) {
-                    throw UnsupportedShardVersionException("unsupported shard version $major for ${if (liveOnly) "live v4" else "legacy fixture"} reader")
-                }
+                requireSupportedMajor(major, liveOnly)
                 repeat(HEADER_EXTRA_INTS) { input.readInt() }
                 log.debug(
                     "Parsing shard {}: footerCount={} major={} minor={} bytes={}",
@@ -120,7 +113,7 @@ object TraceSerializer {
                     footerCount,
                     major,
                     minor,
-                    body.size,
+                    bodyLen,
                 )
 
                 if (minor > MINOR) {
@@ -128,9 +121,10 @@ object TraceSerializer {
                 }
 
                 var observedRecords = 0
-                var readTileRevisionBlock = false
+                val seenBlocks = HashSet<Int>()
                 while (input.available() > 0) {
                     val type = input.readUnsignedByte()
+                    require(seenBlocks.add(type)) { "duplicate shard block type $type" }
                     log.debug("Shard {} next block type {}", path, type)
                     when (type) {
                         FOOT_BLOCK -> {
@@ -173,8 +167,6 @@ object TraceSerializer {
                         }
                         TILE_REVISION_BLOCK -> {
                             require(major == MAJOR || major == LIVE_MAJOR) { "tile revisions are not valid in shard version $major" }
-                            require(!readTileRevisionBlock) { "duplicate tile revision block" }
-                            readTileRevisionBlock = true
                             val count = input.readInt()
                             require(count in 0..MAX_TILE_REVISIONS) { "tile revision count $count exceeds limit $MAX_TILE_REVISIONS" }
                             require(count <= input.available() / TILE_REVISION_BYTES) { "tile revision count $count exceeds remaining shard bytes" }
@@ -197,7 +189,7 @@ object TraceSerializer {
                 require(observedRecords == footerCount) {
                     "footer record count $footerCount does not match $observedRecords"
                 }
-                require((major != MAJOR && major != LIVE_MAJOR) || readTileRevisionBlock) { "missing tile revision block" }
+                require((major != MAJOR && major != LIVE_MAJOR) || TILE_REVISION_BLOCK in seenBlocks) { "missing tile revision block" }
                 if (major == MIGRATABLE_MAJOR) state.markDirty()
             }
             return state
@@ -205,6 +197,12 @@ object TraceSerializer {
             throw unsupported
         } catch (error: Exception) {
             throw IllegalArgumentException("invalid shard $path: ${error.message}", error)
+        }
+    }
+
+    private fun requireSupportedMajor(major: Int, liveOnly: Boolean) {
+        if ((liveOnly && major != LIVE_MAJOR) || (!liveOnly && major != MAJOR && major != MIGRATABLE_MAJOR)) {
+            throw UnsupportedShardVersionException("unsupported shard version $major for ${if (liveOnly) "live v4" else "legacy fixture"} reader")
         }
     }
 
@@ -244,6 +242,7 @@ object TraceSerializer {
             val tileRevisions = state.tileRevisionsSnapshot()
             out.writeInt(tileRevisions.size)
             tileRevisions.forEach { (tile, revision) ->
+                require(revision in 1 until Long.MAX_VALUE) { "invalid tile revision $revision" }
                 out.writeInt(tile.chunkX)
                 out.writeInt(tile.chunkZ)
                 out.writeLong(revision)
@@ -269,6 +268,7 @@ object TraceSerializer {
             out.writeInt(1)
         }
 
+        require(payload.size() <= MAX_SHARD_BYTES - FOOTER_BYTES) { "oversized encoded shard" }
         val body = payload.toByteArray()
         val crc = CRC32().also { it.update(body) }
         val footerBuffer = ByteArrayOutputStream()
@@ -279,17 +279,19 @@ object TraceSerializer {
         return body + footerBuffer.toByteArray()
     }
 
+    @Synchronized
     fun write(path: Path, state: TraceShardState, bounds: Pair<BlockPos, BlockPos>) {
+        require(!TraceArchive.hasManifest(path)) { "Flat-file writer cannot replace segmented trace authority" }
         val bytes = encodeV3(state, bounds)
+        val previous = if (TraceArchive.regularFileExists(path)) readFlatBytes(path).also { parse(it, path) } else null
         Files.createDirectories(path.parent)
         val temp = tempPath(path)
         writeDurable(temp, bytes)
-        parse(Files.readAllBytes(temp), temp)
-        if (Files.exists(path)) {
-            parse(Files.readAllBytes(path), path)
+        parse(readFlatBytes(temp), temp)
+        if (previous != null) {
             val backupTemp = backupTempPath(path)
-            writeDurable(backupTemp, Files.readAllBytes(path))
-            parse(Files.readAllBytes(backupTemp), backupTemp)
+            writeDurable(backupTemp, previous)
+            parse(readFlatBytes(backupTemp), backupTemp)
             moveReplacing(backupTemp, backupPath(path))
             forceDirectory(path.parent)
         }
@@ -299,29 +301,33 @@ object TraceSerializer {
 
     internal fun decodeV3(bytes: ByteArray, label: Path): TraceShardState = parse(bytes, label)
 
-    private fun recoverBackup(path: Path): TraceShardState? {
+    private fun recoverBackup(path: Path, primaryCorrupt: Boolean = false): TraceShardState? {
         val backup = backupPath(path)
-        if (!Files.exists(backup)) return null
-        return try {
-            val bytes = Files.readAllBytes(backup)
-            val recovered = parse(bytes, backup)
-            val temp = tempPath(path)
-            writeDurable(temp, bytes)
-            parse(Files.readAllBytes(temp), temp)
-            moveReplacing(temp, path)
-            forceDirectory(path.parent)
-            recovered
-        } catch (unsupported: UnsupportedShardVersionException) {
-            throw unsupported
-        } catch (error: Exception) {
-            log.warn("Backup recovery failed for {} from {}: {}", path, backup, error.toString())
-            quarantineCorrupt(backup)
-            null
-        }
+        if (!TraceArchive.regularFileExists(backup)) return null
+        val bytes = readFlatBytes(backup)
+        val recovered = parse(bytes, backup)
+        // Restoration failure is not corruption of the verified backup. Preserve
+        // it, propagate the operational failure, and allow backup-only retry.
+        val temp = tempPath(path)
+        writeDurable(temp, bytes)
+        parse(readFlatBytes(temp), temp)
+        if (primaryCorrupt) quarantineCorrupt(path)
+        moveReplacing(temp, path)
+        forceDirectory(path.parent)
+        return recovered
+    }
+
+    private fun readFlatBytes(path: Path): ByteArray {
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!attrs.isRegularFile) throw java.io.IOException("Trace shard is not a regular file: $path")
+        require(attrs.size() <= MAX_SHARD_BYTES) { "Oversized trace shard: $path" }
+        return Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(MAX_SHARD_BYTES.toInt() + 1) }
+            .also { require(it.size <= MAX_SHARD_BYTES) { "Oversized trace shard: $path" } }
     }
 
     private fun writeDurable(path: Path, bytes: ByteArray) {
-        FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE).use { channel ->
+        FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+            StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { channel ->
             var buffer = ByteBuffer.wrap(bytes)
             while (buffer.hasRemaining()) channel.write(buffer)
             channel.force(true)
@@ -349,14 +355,7 @@ object TraceSerializer {
     private fun backupTempPath(path: Path) = path.resolveSibling(".${path.fileName}.bak.tmp")
 
     private fun quarantineCorrupt(path: Path) {
-        try {
-            if (!Files.exists(path)) return
-            Files.move(
-                path,
-                path.resolveSibling("${path.fileName}.corrupt.${System.currentTimeMillis()}.${UUID.randomUUID()}")
-            )
-        } catch (_: Exception) {
-        }
+        Files.move(path, path.resolveSibling("${path.fileName}.corrupt.${System.currentTimeMillis()}.${UUID.randomUUID()}"))
     }
 
     internal fun writeJournalFootTrace(output: DataOutputStream, trace: FootTrace) = writeFootTrace(output, trace)
@@ -371,7 +370,14 @@ object TraceSerializer {
 
     internal fun readJournalSeenState(input: DataInputStream): SeenStateRecord = readSeenState(input)
 
+    internal fun validFootTrace(trace: FootTrace): Boolean =
+        trace.levelKey.length <= 256 && validWorldPoint(trace.x, trace.y, trace.z) && trace.facingYaw.isFinite() &&
+            trace.strength.isFinite() && trace.strength >= 0f &&
+            (trace.kind != TraceKind.FOOTPRINT || trace.support != null) &&
+            (trace.support?.let { validBlockPos(it.position) && it.blockId.toString().length <= 256 } ?: true)
+
     private fun writeFootTrace(output: DataOutputStream, trace: FootTrace) {
+        require(validFootTrace(trace)) { "trace cannot be safely represented in the archive" }
         output.writeUTF(trace.id.toString())
         output.writeUTF(trace.levelKey)
         output.writeDouble(trace.x)
@@ -399,6 +405,10 @@ object TraceSerializer {
     }
 
     private fun writeAnnotation(output: DataOutputStream, annotation: TraceAnnotation, live: Boolean = false) {
+        require(annotation.text.length <= 256 && annotation.icon.length <= 64 && annotation.team.id.length <= 64 &&
+            annotation.revision >= 0 && validBlockPos(annotation.position) && validBlockPos(annotation.targetBlock)) {
+            "annotation cannot be safely represented in the archive"
+        }
         output.writeUTF(annotation.id.toString())
         output.writeUTF(annotation.text)
         output.writeUTF(annotation.icon)
@@ -424,6 +434,7 @@ object TraceSerializer {
     }
 
     private fun writeSeenState(output: DataOutputStream, state: SeenStateRecord) {
+        require(state.highestRevision >= 0) { "negative seen-state revision" }
         output.writeLong(state.annotationId.mostSignificantBits)
         output.writeLong(state.annotationId.leastSignificantBits)
         output.writeLong(state.playerId.mostSignificantBits)
@@ -456,10 +467,7 @@ object TraceSerializer {
         val y = input.readDouble()
         val z = input.readDouble()
         val facingYaw = input.readFloat()
-        require(x.isFinite() && y.isFinite() && z.isFinite() && facingYaw.isFinite()) { "non-finite trace geometry" }
-        require(kotlin.math.abs(x) <= 30_000_001.0 && kotlin.math.abs(z) <= 30_000_001.0 && y in -2048.0..2048.0) {
-            "trace geometry exceeds world bounds"
-        }
+        require(validWorldPoint(x, y, z) && facingYaw.isFinite()) { "invalid trace geometry" }
         val movementOrdinal = input.readUnsignedByte()
         require(movementOrdinal in MovementClass.values().indices) { "invalid movement class" }
         val movement = MovementClass.values()[movementOrdinal]
@@ -474,11 +482,12 @@ object TraceSerializer {
         return FootTrace(id, levelKey, x, y, z, facingYaw, movement, strength, sequence, sequenceIndex, createdAt, epoch, surviving, player)
     }
 
+    private fun validBlockPos(position: BlockPos): Boolean =
+        position.x in -30_000_001..30_000_001 && position.z in -30_000_001..30_000_001 && position.y in -2048..2048
+
     private fun readBlockPos(input: DataInputStream, label: String): BlockPos {
         val position = BlockPos(input.readInt(), input.readInt(), input.readInt())
-        require(kotlin.math.abs(position.x) <= 30_000_001 && kotlin.math.abs(position.z) <= 30_000_001 && position.y in -2048..2048) {
-            "$label exceeds world bounds"
-        }
+        require(validBlockPos(position)) { "$label exceeds world bounds" }
         return position
     }
 
@@ -487,12 +496,8 @@ object TraceSerializer {
         val text = readUtf(input, 256, "annotation text")
         val icon = readUtf(input, 64, "annotation icon")
         val color = input.readInt()
-        val x = input.readInt()
-        val y = input.readInt()
-        val z = input.readInt()
-        val tx = input.readInt()
-        val ty = input.readInt()
-        val tz = input.readInt()
+        val position = readBlockPos(input, "annotation position")
+        val target = readBlockPos(input, "annotation target")
         val team = TraceTeam(readUtf(input, 64, "annotation team"))
         val revision = input.readInt()
         require(revision >= 0) { "negative annotation revision" }
@@ -504,7 +509,7 @@ object TraceSerializer {
             }
             if (size == 0) null else ByteArray(size).also(input::readFully)
         } else null
-        return TraceAnnotation(id, text, icon, color, BlockPos(x, y, z), BlockPos(tx, ty, tz), team, revision, creator, echo)
+        return TraceAnnotation(id, text, icon, color, position, target, team, revision, creator, echo)
     }
 
     private fun readSeenState(input: DataInputStream): SeenStateRecord {

@@ -2,6 +2,7 @@ package com.goodcontent.footprintsanddeathechoes.trace
 
 import com.goodcontent.footprintsanddeathechoes.api.event.TraceEpisodeEvent
 import com.goodcontent.footprintsanddeathechoes.storage.ShardRead
+import com.goodcontent.footprintsanddeathechoes.diagnostics.RuntimeDiagnostics
 import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import net.minecraft.core.BlockPos
@@ -18,8 +19,8 @@ import java.util.UUID
 /** Owns trace journey identity and publishes domain events without knowing any consumer. */
 object TraceEpisodes {
     private const val ROOT = "PlayerTracesThreadEpisode"
-    private data class ReturnState(
-        val dimension: ResourceKey<Level>,
+    internal data class ReturnState(
+        val dimension: ResourceLocation,
         val origin: BlockPos,
         val episodeId: String,
         var armed: Boolean = false,
@@ -29,7 +30,7 @@ object TraceEpisodes {
 
     fun traceCommitted(player: ServerPlayer) {
         val state = state(player) ?: ReturnState(
-            player.serverLevel().dimension(), player.blockPosition(), token(player)
+            player.serverLevel().dimension().location(), player.blockPosition(), token(player)
         ).also { returns[player.uuid] = it; save(player, it) }
         if (state.committedPublished) return
         post(player, TraceEpisodeEvent.Kind.COMMITTED, state)
@@ -40,7 +41,7 @@ object TraceEpisodes {
     fun checkReturn(player: ServerPlayer, storage: TraceStorageManager) {
         if (player.tickCount % 20 != 0) return
         val state = state(player) ?: return
-        if (player.serverLevel().dimension() != state.dimension) {
+        if (player.serverLevel().dimension().location() != state.dimension) {
             if (!state.armed) { state.armed = true; save(player, state) }
             return
         }
@@ -58,7 +59,9 @@ object TraceEpisodes {
                 BlockPos(center.x + 8, center.y + 8, center.z + 8),
             ).any { it.sourcePlayerInternal == player.uuid && it.createdAt <= player.serverLevel().gameTime - 6000 }
         } catch (error: TraceReadUnavailableException) {
-            if (error.status != ShardRead.Loading) throw error
+            if (error.status != ShardRead.Loading) {
+                RuntimeDiagnostics.event("persistence", "trace.return", "deferred", "archive_not_ready")
+            }
             return
         }
         if (oldOwnTrace) {
@@ -71,29 +74,35 @@ object TraceEpisodes {
     fun forget(player: ServerPlayer) { returns.remove(player.uuid) }
 
     private fun post(player: ServerPlayer, kind: TraceEpisodeEvent.Kind, state: ReturnState) {
-        MinecraftForge.EVENT_BUS.post(TraceEpisodeEvent(player, kind, state.episodeId, state.dimension, state.origin))
+        val dimension = ResourceKey.create<Level>(net.minecraft.core.registries.Registries.DIMENSION, state.dimension)
+        MinecraftForge.EVENT_BUS.post(TraceEpisodeEvent(player, kind, state.episodeId, dimension, state.origin))
     }
 
     private fun state(player: ServerPlayer): ReturnState? = returns[player.uuid] ?: run {
         val persisted = player.persistentData.getCompound(Player.PERSISTED_NBT_TAG)
         if (!persisted.contains(ROOT, Tag.TAG_COMPOUND.toInt())) return@run null
-        val root = persisted.getCompound(ROOT)
-        val dimensionId = ResourceLocation.tryParse(root.getString("dimension")) ?: return@run null
+        decode(persisted.getCompound(ROOT))?.also { returns[player.uuid] = it }
+    }
+
+    internal fun decode(root: CompoundTag): ReturnState? {
+        if (!root.contains("origin", Tag.TAG_LONG.toInt())) return null
+        val dimensionId = ResourceLocation.tryParse(root.getString("dimension"))?.takeIf { it.path.isNotEmpty() }
+            ?: return null
         val episodeId = root.getString("token")
-        if (!validEpisodeId(episodeId)) return@run null
-        ReturnState(
-            ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION, dimensionId),
+        if (!validEpisodeId(episodeId)) return null
+        return ReturnState(
+            dimensionId,
             BlockPos.of(root.getLong("origin")),
             episodeId,
             root.getBoolean("armed"),
             root.getBoolean("committedPublished"),
-        ).also { returns[player.uuid] = it }
+        )
     }
 
     private fun save(player: ServerPlayer, state: ReturnState) {
         val persisted = player.persistentData.getCompound(Player.PERSISTED_NBT_TAG)
         val root = CompoundTag()
-        root.putString("dimension", state.dimension.location().toString())
+        root.putString("dimension", state.dimension.toString())
         root.putLong("origin", state.origin.asLong())
         root.putString("token", state.episodeId)
         root.putBoolean("armed", state.armed)
@@ -108,7 +117,7 @@ object TraceEpisodes {
         player.persistentData.put(Player.PERSISTED_NBT_TAG, persisted)
     }
 
-    private fun token(player: ServerPlayer) = "${player.uuid}:trace:${player.server.tickCount}"
+    private fun token(player: ServerPlayer) = "${player.uuid}:trace:${UUID.randomUUID()}"
     private fun validEpisodeId(value: String) = value.isNotBlank() && value.length <= 128 &&
         value.all { it.code in 0x21..0x7e }
 }

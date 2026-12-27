@@ -7,6 +7,7 @@ import net.minecraft.core.BlockPos
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
@@ -31,7 +32,9 @@ class ArchivePublicationFailureTest {
         val staged = committed.snapshot().first.apply { applyPublishedAnnotation(id, updated, request) }
         val payload = encode(staged)
         Files.createDirectory(tempManifest) // segment can be written; next manifest cannot be published
-        assertThrows(Exception::class.java) { TraceArchive.publish(path, payload, staged.archiveRevision()) }
+        assertThrows(IOException::class.java) { TraceArchive.publish(path, payload, staged.archiveRevision()) }
+        assertTrue(Files.isRegularFile(path.resolveSibling("${path.fileName}.seg.000000000002")),
+            "The segment must have staged successfully before the blocked manifest publication")
         assertFalse(TraceArchive.confirmDurable(path, staged.archiveRevision()),
             "an uncommitted new receipt must not be acknowledged")
         val prior = assertInstanceOf(ShardRead.Present::class.java, LiveShardReader.read(path)).value as TraceShardState

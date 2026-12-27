@@ -11,8 +11,6 @@ import net.minecraftforge.event.entity.living.LivingDeathEvent
 import com.goodcontent.footprintsanddeathechoes.network.TracesNetwork
 import net.minecraft.server.level.ServerLevel
 import net.minecraftforge.event.level.BlockEvent
-import net.minecraftforge.event.level.ExplosionEvent
-import net.minecraftforge.event.level.PistonEvent
 import net.minecraftforge.event.level.ChunkEvent
 import net.minecraftforge.eventbus.api.EventPriority
 import com.goodcontent.footprintsanddeathechoes.api.ReturnSummaryApi
@@ -46,6 +44,7 @@ object TracesForgeEvents {
     @SubscribeEvent
     fun onPlayerChangedDimension(event: PlayerEvent.PlayerChangedDimensionEvent) {
         val player = event.entity as? ServerPlayer ?: return
+        TracesNetwork.onPlayerChangedDimension(player)
         TracesMod.getRuntime(player.server).onPlayerChangedDimension(player, event.from)
     }
 
@@ -63,7 +62,7 @@ object TracesForgeEvents {
         val runtime = TracesMod.getRuntime(player.server)
         runtime.onPlayerLogin(player)
         TracesNetwork.onPlayerLogin(player)
-        if (com.goodcontent.footprintsanddeathechoes.config.TracesConfig.common.devVisualFixture.get() || java.lang.Boolean.getBoolean("traces.visualValidation")) {
+        if (com.goodcontent.footprintsanddeathechoes.server.TraceVisualFixtureGuard.allows(level)) {
             runtime.seedVisualFixture(level, player)
         }
     }
@@ -71,8 +70,9 @@ object TracesForgeEvents {
     @SubscribeEvent
     fun onLogout(event: PlayerEvent.PlayerLoggedOutEvent) {
         val player = event.entity as? ServerPlayer ?: return
-        val runtime = TracesMod.getRuntime(player.server)
-        runtime.onPlayerLogout(player)
+        // ServerStopping closes and removes the archive owner before PlayerList's final
+        // disconnects. A late logout must not create a second writer for that same world.
+        TracesMod.runtimeIfPresent(player.server)?.onPlayerLogout(player)
         ReturnSummaryApi.recordLogout(player)
         TraceEpisodes.forget(player)
         TracesNetwork.onPlayerLogout(player)
@@ -96,13 +96,8 @@ object TracesForgeEvents {
         TracesMod.runtimeIfPresent(level.server)?.onChunkUnloaded(level, event.chunk.pos.x, event.chunk.pos.z)
     }
 
-    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
-    fun onBlockBroken(event: BlockEvent.BreakEvent) {
-        if (event.isCanceled) return
-        val level = event.level as? ServerLevel ?: return
-        TracesMod.getRuntime(level.server).onSupportRemoved(level, event.pos)
-    }
-
+    // Break, piston and explosion events can describe operations that never change a block.
+    // ErosionService rechecks actual loaded supports before deleting any saved footprint.
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     fun onFluidPlaced(event: BlockEvent.FluidPlaceBlockEvent) {
         if (event.isCanceled) return
@@ -110,22 +105,5 @@ object TracesForgeEvents {
         TracesMod.getRuntime(level.server).onFluidPlaced(level, event.pos)
     }
 
-    @SubscribeEvent(priority = EventPriority.LOWEST)
-    fun onExplosion(event: ExplosionEvent.Detonate) {
-        val level = event.level as? ServerLevel ?: return
-        val runtime = TracesMod.getRuntime(level.server)
-        event.affectedBlocks.forEach { runtime.onSupportRemoved(level, it) }
-    }
-
-    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
-    fun onPiston(event: PistonEvent.Pre) {
-        if (event.isCanceled) return
-        val level = event.level as? ServerLevel ?: return
-        val resolver = event.structureHelper ?: return
-        if (!resolver.resolve()) return
-        val runtime = TracesMod.getRuntime(level.server)
-        resolver.toPush.forEach { runtime.onSupportRemoved(level, it) }
-        resolver.toDestroy.forEach { runtime.onSupportRemoved(level, it) }
-    }
 
 }

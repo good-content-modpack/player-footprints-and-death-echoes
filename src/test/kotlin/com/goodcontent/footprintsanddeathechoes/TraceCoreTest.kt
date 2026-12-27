@@ -395,6 +395,8 @@ class TraceCoreTest {
         }
 
         val acknowledgement = FriendlyByteBuf(Unpooled.buffer()).apply {
+            writeVarLong(1L)
+            writeUtf("minecraft:overworld", 256)
             writeVarInt(1)
             writeUtf(UUID.randomUUID().toString(), 36)
             writeVarInt(-1)
@@ -431,6 +433,24 @@ class TraceCoreTest {
         val recovered = TraceSerializer.read(shardPath)
         assertEquals(prior.footTraces.single().id, recovered.footTraces.single().id)
         assertEquals(prior.footTraces.single().id, TraceSerializer.read(shardPath).footTraces.single().id)
+    }
+
+    @Test
+    fun backupOnlyReopensAfterBlockedRestoreWithoutQuarantiningIt(@TempDir dir: Path) {
+        val shardPath = dir.resolve("r.0.0.traces")
+        val prior = stateWithTrace("prior")
+        TraceSerializer.write(shardPath, prior, Geometry.shardToBounds(0, 0))
+        TraceSerializer.write(shardPath, stateWithTrace("newer"), Geometry.shardToBounds(0, 0))
+        val backup = dir.resolve("r.0.0.traces.bak")
+        val saved = Files.readAllBytes(backup)
+        Files.delete(shardPath)
+        val blocked = Files.createDirectory(dir.resolve(".r.0.0.traces.tmp"))
+        assertThrows(java.io.IOException::class.java) { TraceSerializer.read(shardPath) }
+        assertTrue(saved.contentEquals(Files.readAllBytes(backup)))
+        assertFalse(Files.exists(shardPath))
+        Files.delete(blocked)
+        assertEquals(prior.footTraces.single().id, TraceSerializer.read(shardPath).footTraces.single().id)
+        assertTrue(saved.contentEquals(Files.readAllBytes(shardPath)))
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.goodcontent.footprintsanddeathechoes.storage
 
 import com.goodcontent.footprintsanddeathechoes.domain.BloodPoolRecord
 import com.goodcontent.footprintsanddeathechoes.domain.DeathEchoRecord
+import com.goodcontent.footprintsanddeathechoes.echo.EchoClipCodec
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.Tag
@@ -140,7 +141,8 @@ class DeathTraceSavedData : SavedData() {
         }
         val boundsX = minX..maxX
         val boundsZ = minZ..maxZ
-        return candidates.distinct().filter { record ->
+        // Records have unique IDs and each is indexed in exactly one traversed chunk.
+        return candidates.filter { record ->
             val (x, z) = position(record)
             x in boundsX && z in boundsZ
         }
@@ -164,26 +166,46 @@ class DeathTraceSavedData : SavedData() {
         private const val MAX_CHUNKS_PER_RECORD = 4L
 
         fun get(level: ServerLevel): DeathTraceSavedData =
-            level.dataStorage.computeIfAbsent(::load, ::DeathTraceSavedData, KEY)
+            TraceSavedDataAuthority.get(level, KEY, ::load, ::DeathTraceSavedData)
 
         fun load(tag: CompoundTag): DeathTraceSavedData = DeathTraceSavedData().also { data ->
-            require(tag.getInt("schema") == SCHEMA) { "Unsupported Traces death-store schema ${tag.getInt("schema")}; expected $SCHEMA" }
-            if (tag.contains("pools", Tag.TAG_LIST.toInt())) {
-                tag.getList("pools", Tag.TAG_COMPOUND.toInt()).forEach { raw ->
-                    runCatching { loadPool(raw as CompoundTag) }.getOrNull()?.let { record ->
-                        data.pools += record
-                        data.indexPool(record)
-                        data.indexPoolChunk(record)
-                    }
-                }
+            require(tag.contains("schema", Tag.TAG_INT.toInt()) && tag.getInt("schema") == SCHEMA) {
+                "Unsupported Traces death-store schema ${tag.getInt("schema")}; expected $SCHEMA"
             }
-            if (tag.contains("echoes", Tag.TAG_LIST.toInt())) {
-                tag.getList("echoes", Tag.TAG_COMPOUND.toInt()).forEach { raw ->
-                    runCatching { loadEcho(raw as CompoundTag) }.getOrNull()?.let { record ->
-                        data.echoes += record
-                        data.indexEcho(record)
-                        data.indexEchoChunk(record)
+            // Reject an ambiguous or malformed save without registering a writable
+            // partial snapshot. Otherwise the next death could erase the rejected rows.
+            val poolIds = HashSet<UUID>()
+            val echoIds = HashSet<UUID>()
+            val echoedPools = HashSet<UUID>()
+            forEachSavedRecord(tag, "pools") { raw ->
+                val record = loadPool(raw)
+                require(poolIds.add(record.id)) { "Duplicate blood pool ID" }
+                data.pools += record
+                data.indexPool(record)
+                data.indexPoolChunk(record)
+            }
+            forEachSavedRecord(tag, "echoes") { raw ->
+                val record = loadEcho(raw)
+                require(echoIds.add(record.id) && echoedPools.add(record.bloodPoolId)) { "Duplicate death echo identity" }
+                EchoClipCodec.decodeQuantized(record.encodedClip)
+                data.echoes += record
+                data.indexEcho(record)
+                data.indexEchoChunk(record)
+            }
+        }
+
+        private inline fun forEachSavedRecord(tag: CompoundTag, name: String, use: (CompoundTag) -> Unit) {
+            val records = tag.get(name) as? ListTag ?: throw IllegalArgumentException("Missing death-store $name")
+            records.forEachIndexed { index, raw ->
+                try {
+                    val row = raw as CompoundTag
+                    require(row.contains("x", Tag.TAG_DOUBLE.toInt()) && row.contains("y", Tag.TAG_DOUBLE.toInt()) &&
+                        row.contains("z", Tag.TAG_DOUBLE.toInt()) && row.contains("created", Tag.TAG_LONG.toInt())) {
+                        "Missing or invalid death-store coordinates/timestamp"
                     }
+                    use(row)
+                } catch (error: Exception) {
+                    throw IllegalArgumentException("Invalid death-store $name record $index; saved bytes left intact", error)
                 }
             }
         }

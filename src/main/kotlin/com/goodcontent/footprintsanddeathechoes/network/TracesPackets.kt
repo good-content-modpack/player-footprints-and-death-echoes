@@ -36,26 +36,35 @@ data class TraceQueryRequestPacket(val radius: Int) {
 
 data class SeenAnnotation(val id: String, val revision: Int)
 
-data class TraceAnnotationsSeenPacket(val annotations: List<SeenAnnotation>) {
+data class TraceAnnotationsSeenPacket(val generation: Long, val dimension: String, val annotations: List<SeenAnnotation>) {
     fun encode(buf: FriendlyByteBuf) {
-        val visible = annotations.take(256)
-        buf.writeVarInt(visible.size)
-        visible.forEach {
-            buf.writeUtf(it.id)
+        require(generation > 0 && dimension.isNotBlank() && dimension.length <= 256)
+        require(annotations.size <= 256)
+        buf.writeVarLong(generation)
+        buf.writeUtf(dimension, 256)
+        buf.writeVarInt(annotations.size)
+        annotations.forEach {
+            require(it.revision >= 0)
+            buf.writeUtf(it.id, 36)
             buf.writeVarInt(it.revision)
         }
     }
 
     companion object {
         fun decode(buf: FriendlyByteBuf): TraceAnnotationsSeenPacket {
+            val generation = buf.readVarLong()
+            val dimension = buf.readUtf(256)
+            require(generation > 0 && dimension.isNotBlank()) { "annotation acknowledgement scope is invalid" }
             val count = buf.readVarInt()
-            require(count in 0..256) { "annotation acknowledgement count is invalid" }
-            return TraceAnnotationsSeenPacket(List(count) {
+            require(count in 0..256 && count <= buf.readableBytes() / 2) { "annotation acknowledgement count is invalid" }
+            val entries = List(count) {
                 val id = buf.readUtf(36)
                 val revision = buf.readVarInt()
                 require(revision >= 0) { "annotation acknowledgement revision is invalid" }
                 SeenAnnotation(id, revision)
-            })
+            }
+            require(!buf.isReadable) { "unexpected acknowledgement data" }
+            return TraceAnnotationsSeenPacket(generation, dimension, entries)
         }
     }
 }

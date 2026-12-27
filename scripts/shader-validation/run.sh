@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../good-content-modpack}"
 DEPS="$ROOT/build/shader-compat/deps"
-RUN="$ROOT/build/visual-run"
 SHADER_NAME="ComplementaryReimagined_r5.8.1.zip"
 SHADER_SOURCE="$PACK_ROOT/shaderpacks/$SHADER_NAME"
 
@@ -49,27 +48,10 @@ SHADER_SHA256="$(sha256sum "$SHADER_SOURCE" | awk '{print $1}')"
   exit 1
 }
 
-cd "$ROOT"
-./gradlew prepareVisualValidation
-mkdir -p "$RUN/shaderpacks" "$RUN/config"
-rm -rf "$RUN/mods"
-cp "$SHADER_SOURCE" "$RUN/shaderpacks/$SHADER_NAME"
-cat >"$RUN/config/oculus.properties" <<EOF
-colorSpace=SRGB
-disableUpdateMessage=true
-enableDebugOptions=false
-maxShadowRenderDistance=16
-shaderPack=$SHADER_NAME
-enableShaders=true
-EOF
-cat >"$RUN/options.txt" <<'EOF'
-version:3465
-tutorialStep:none
-key_iris.keybind.reload:key.keyboard.unknown
-key_iris.keybind.toggleShaders:key.keyboard.unknown
-key_iris.keybind.shaderPackSelection:key.keyboard.unknown
-EOF
-cat >"$RUN/shader-compat-artifacts.json" <<EOF
+# Only the visual runner provisions a world, once and under its own attempt directory.
+RECEIPT="$(mktemp)"
+trap 'rm -f -- "$RECEIPT"' EXIT
+cat >"$RECEIPT" <<EOF
 {
   "minimalRuntimeMods": [
     {"name": "Embeddium", "version": "0.3.31+mc1.20.1", "sha1": "bb2fa8f3e493af16af9160d049f96c614a1faf2f"},
@@ -81,5 +63,5 @@ cat >"$RUN/shader-compat-artifacts.json" <<EOF
 }
 EOF
 
-TRACES_REFERENCE_PACK="$PACK_ROOT" TRACES_REUSE_VISUAL_RUN=1 TRACES_SHADER_COMPAT=1 \
+TRACES_REFERENCE_PACK="$PACK_ROOT" TRACES_SHADER_COMPAT=1 TRACES_SHADER_COMPAT_RECEIPT="$RECEIPT" \
   "$ROOT/scripts/visual-validation/run.sh"

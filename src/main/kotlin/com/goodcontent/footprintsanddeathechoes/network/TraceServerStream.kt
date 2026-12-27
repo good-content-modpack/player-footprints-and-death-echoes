@@ -19,6 +19,17 @@ import java.util.UUID
 
 internal data class TileCoordinate(val chunkX: Int, val chunkZ: Int)
 
+internal fun traceTileNeedsPublication(lastWire: Long?, lastStorage: Long?, storage: Long, notifiedUnavailable: Boolean): Boolean =
+    notifiedUnavailable || lastWire == null || lastStorage != storage
+
+internal fun issueTraceTileWireRevision(previousIssued: Long?, lastStorage: Long?, storage: Long): Long {
+    val revision = nextTraceTileWireRevision(previousIssued, lastStorage, storage, null, 0)
+    // The payload may be unchanged, but a recovery page must supersede the
+    // retained stale tile rather than be mistaken for a duplicate packet.
+    return if (previousIssued != null && revision <= previousIssued && previousIssued < Long.MAX_VALUE)
+        previousIssued + 1L else revision
+}
+
 internal fun <T> rotatedRoundRobin(players: List<T>, start: Int): List<T> =
     if (players.isEmpty()) emptyList() else players.indices.map { players[(start + it) % players.size] }
 
@@ -94,6 +105,7 @@ internal class TraceServerStream(
         logins[player.uuid] = player.serverLevel().gameTime
     }
     fun logout(player: ServerPlayer) { unsubscribe(player.uuid); logins.remove(player.uuid) }
+    fun changedDimension(player: ServerPlayer) { unsubscribe(player.uuid) }
     fun clear() {
         subscriptions.keys.toList().forEach(::unsubscribe)
         pending.clear(); logins.clear()
@@ -317,12 +329,14 @@ internal class TraceServerStream(
                 if (tile !in sub.wanted) continue
                 when (val read = storage.maintenanceTile(tile.chunkX, tile.chunkZ)) {
                     ShardRead.Absent -> {
-                        if (sub.sentStorageRevisions[tile] == 0L && tile in sub.sentRevisions) continue
+                        if (!traceTileNeedsPublication(sub.sentRevisions[tile], sub.sentStorageRevisions[tile], 0L,
+                                tile in sub.unavailableNotified)) continue
                         transfer = startTransfer(sub, tile, null, 0L, id) ?: return
                     }
                     is ShardRead.Present -> {
                         val revision = read.value.tileRevision(tile.chunkX, tile.chunkZ)
-                        if (sub.sentStorageRevisions[tile] == revision && tile in sub.sentRevisions) continue
+                        if (!traceTileNeedsPublication(sub.sentRevisions[tile], sub.sentStorageRevisions[tile], revision,
+                                tile in sub.unavailableNotified)) continue
                         transfer = startTransfer(sub, tile, read.value, revision, id) ?: return
                     }
                     else -> { signalUnavailable(player, sub, tile); sub.queued.addLast(tile); return }
@@ -362,10 +376,7 @@ internal class TraceServerStream(
             return null
         }
         val count = state?.livingTraceTileCount(tile.chunkX, tile.chunkZ) ?: 0
-        val previousIssued = sub.issuedRevisions[tile]
-        val wireRevision = nextTraceTileWireRevision(previousIssued, sub.sentStorageRevisions[tile], revision, null, 0)
-        val issued = if (previousIssued != null && wireRevision <= previousIssued && previousIssued < Long.MAX_VALUE)
-            previousIssued + 1L else wireRevision
+        val issued = issueTraceTileWireRevision(sub.issuedRevisions[tile], sub.sentStorageRevisions[tile], revision)
         sub.issuedRevisions[tile] = issued
         return TraceTileTransfer(tile, revision, issued, count, maxOf(1, (count + PAGE_SIZE - 1) / PAGE_SIZE),
             currentTick, state?.let { java.lang.ref.WeakReference(it) })

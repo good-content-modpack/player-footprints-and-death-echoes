@@ -4,7 +4,8 @@ import com.goodcontent.footprintsanddeathechoes.network.TraceQueryResponsePacket
 
 object TracesClientNetworkHandler {
     fun accept(payload: TraceQueryResponsePacket) {
-        if (net.minecraft.client.Minecraft.getInstance().level?.dimension()?.location()?.toString() != payload.dimension) return
+        val client = net.minecraft.client.Minecraft.getInstance()
+        if (!client.isSameThread || client.level?.dimension()?.location()?.toString() != payload.dimension) return
         if (!TracesClientState.beginTraceSubscription(
             payload.subscriptionGeneration,
             payload.dimension,

@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../good-content-modpack}"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
-OUT="$ROOT/build/visual-validation/$RUN_ID"
-HELPER="$ROOT/build/visual-helper"
+if [[ "${TRACES_REUSE_VISUAL_RUN:-0}" == "1" ]]; then
+  echo "Cannot reuse a shared visual save; each run owns a fresh disposable attempt" >&2
+  exit 1
+fi
+mkdir -p "$ROOT/build/visual-validation"
+OUT="$(mktemp -d "$ROOT/build/visual-validation/attempt-XXXXXXXXXX")"
+RUN_ID="${OUT##*/}"
+RUN="$OUT/run"
+HELPER="$OUT/helper"
 
 if ! command -v java >/dev/null 2>&1 || ! command -v javac >/dev/null 2>&1; then
   if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" && -x "$JAVA_HOME/bin/javac" ]]; then
@@ -43,7 +49,7 @@ fi
 DISPLAY_VALUE=":$DISPLAY_NUM"
 mkdir -p "$OUT" "$HELPER"
 
-GRADLE_ARGS=()
+GRADLE_ARGS=("-PtracesVisualRunDir=$RUN")
 SHADER_COMPAT=false
 SHADER_PACK_JSON=null
 if [[ "${TRACES_SHADER_COMPAT:-0}" == "1" ]]; then
@@ -61,28 +67,21 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 cd "$ROOT"
-if [[ "${TRACES_REUSE_VISUAL_RUN:-0}" == "1" ]]; then
-  [[ -f "$ROOT/build/visual-run/saves/Traces Visual/level.dat" ]] || { echo "no persisted visual run to reuse" >&2; exit 1; }
-  ./gradlew "${GRADLE_ARGS[@]}" compileKotlin compileJava
-else
-  rm -rf "$ROOT/build/visual-run"
-  ./gradlew "${GRADLE_ARGS[@]}" prepareVisualValidation compileKotlin compileJava
-fi
+./gradlew "${GRADLE_ARGS[@]}" prepareVisualValidation compileKotlin compileJava
 javac -d "$HELPER" scripts/visual-validation/VisualValidationCapture.java
 
-OPTIONS_FILE="$ROOT/build/visual-run/options.txt"
-if [[ -f "$OPTIONS_FILE" ]]; then
-  sed -i 's/^tutorialStep:.*/tutorialStep:none/' "$OPTIONS_FILE"
-else
-  printf 'tutorialStep:none\n' >"$OPTIONS_FILE"
-fi
+OPTIONS_FILE="$RUN/options.txt"
+printf 'tutorialStep:none\n' >"$OPTIONS_FILE"
 
 if [[ "$SHADER_COMPAT" == "true" ]]; then
   SHADER_PACK="ComplementaryReimagined_r5.8.1.zip"
   SHADER_SOURCE="$PACK_ROOT/shaderpacks/$SHADER_PACK"
   [[ -f "$SHADER_SOURCE" ]] || { echo "missing shader pack: $SHADER_SOURCE" >&2; exit 1; }
-  mkdir -p "$ROOT/build/visual-run/shaderpacks" "$ROOT/build/visual-run/config"
-  cp "$SHADER_SOURCE" "$ROOT/build/visual-run/shaderpacks/$SHADER_PACK"
+  mkdir -p "$RUN/shaderpacks" "$RUN/config"
+  cp "$SHADER_SOURCE" "$RUN/shaderpacks/$SHADER_PACK"
+  printf '%s\n' 'version:3465' 'tutorialStep:none' \
+    'key_iris.keybind.reload:key.keyboard.unknown' 'key_iris.keybind.toggleShaders:key.keyboard.unknown' \
+    'key_iris.keybind.shaderPackSelection:key.keyboard.unknown' >"$OPTIONS_FILE"
   printf '%s\n' \
     'colorSpace=SRGB' \
     'disableUpdateMessage=false' \
@@ -90,18 +89,17 @@ if [[ "$SHADER_COMPAT" == "true" ]]; then
     'maxShadowRenderDistance=32' \
     "shaderPack=$SHADER_PACK" \
     'enableShaders=true' \
-    >"$ROOT/build/visual-run/config/oculus.properties"
+    >"$RUN/config/oculus.properties"
 fi
 
 Xvfb "$DISPLAY_VALUE" -screen 0 1280x720x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 &
 xvfb_pid=$!
 sleep 1
 kill -0 "$xvfb_pid" 2>/dev/null || { echo "Xvfb failed to start on $DISPLAY_VALUE" >&2; exit 1; }
-rm -f "$ROOT/build/visual-run/logs/latest.log"
 DISPLAY="$DISPLAY_VALUE" ./gradlew "${GRADLE_ARGS[@]}" runClient -PtracesVisual=true >"$OUT/client-console.log" 2>&1 &
 client_pid=$!
 
-log="$ROOT/build/visual-run/logs/latest.log"
+log="$RUN/logs/latest.log"
 deadline=$((SECONDS + ${TRACES_VISUAL_STARTUP_TIMEOUT:-360}))
 readiness_pattern='Traces render-level stage observed'
 until [[ -f "$log" ]] && grep -q 'TRACES_VISUAL_FIXTURE' "$log" && grep -q "$readiness_pattern" "$log"; do
@@ -151,8 +149,8 @@ grep -Fq 'noteEchoes=1' "$log" || {
   exit 1
 }
 if [[ "$SHADER_COMPAT" == "true" ]]; then
-  if [[ -f "$ROOT/build/visual-run/shader-compat-artifacts.json" ]]; then
-    cp "$ROOT/build/visual-run/shader-compat-artifacts.json" "$OUT/shader-compat-artifacts.json"
+  if [[ -n "${TRACES_SHADER_COMPAT_RECEIPT:-}" ]]; then
+    cp "$TRACES_SHADER_COMPAT_RECEIPT" "$OUT/shader-compat-artifacts.json"
   else
     shader_sha256="$(sha256sum "$SHADER_SOURCE" | awk '{print $1}')"
     printf '{\n  "shaderPack": {"name": "%s", "sha256": "%s"},\n  "shadersEnabled": true\n}\n' \
@@ -173,7 +171,7 @@ cat >"$OUT/manifest.json" <<EOF
   "display": "$DISPLAY_VALUE",
   "resolution": "1280x720",
   "world": "Traces Visual",
-  "reusedPersistedWorld": $([[ "${TRACES_REUSE_VISUAL_RUN:-0}" == "1" ]] && echo true || echo false),
+  "reusedPersistedWorld": false,
   "payloadLimit": 512,
   "fullScreenPostProcessing": false,
   "shaderCompatibility": $SHADER_COMPAT,

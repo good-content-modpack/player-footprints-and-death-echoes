@@ -4,6 +4,7 @@ import com.goodcontent.footprintsanddeathechoes.TracesMod
 import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
 import com.goodcontent.footprintsanddeathechoes.domain.GLOBAL_TEAM
 import net.minecraft.resources.ResourceLocation
+import net.minecraftforge.network.NetworkDirection
 import net.minecraftforge.network.NetworkEvent
 import net.minecraftforge.network.NetworkRegistry
 import net.minecraftforge.network.PacketDistributor
@@ -12,10 +13,16 @@ import net.minecraftforge.api.distmarker.Dist
 import net.minecraftforge.fml.DistExecutor
 import java.util.function.Supplier
 import java.util.UUID
+import java.util.Optional
 import com.mojang.logging.LogUtils
 
 internal fun noteCommandMayStage(expectedDimension: String, actualDimension: String, sameConnection: Boolean): Boolean =
     sameConnection && expectedDimension.isNotEmpty() && expectedDimension == actualDimension
+
+internal fun seenAcknowledgementMayApply(generation: Long, dimension: String, currentGeneration: Long,
+                                         subscriptionDimension: String, playerDimension: String, currentConnection: Boolean): Boolean =
+    currentConnection && generation == currentGeneration && dimension.isNotEmpty() &&
+        dimension == subscriptionDimension && dimension == playerDimension
 
 internal fun nextTraceTileWireRevision(lastSent: Long?, previousStorageRevision: Long?, storageRevision: Long, previousCleanupCount: Int?, cleanupCount: Int): Long {
     require(storageRevision >= 0L && cleanupCount >= 0)
@@ -27,7 +34,7 @@ internal fun nextTraceTileWireRevision(lastSent: Long?, previousStorageRevision:
 
 object TracesNetwork {
     private val logger = LogUtils.getLogger()
-    internal const val PROTOCOL = "footprints_and_death_echoes_v12"
+    internal const val PROTOCOL = "footprints_and_death_echoes_v13"
     private val streamer by lazy {
         TraceServerStream(
             send = { player, packet -> channel.send(PacketDistributor.PLAYER.with { player }, packet) },
@@ -42,27 +49,23 @@ object TracesNetwork {
     )
 
     fun register() {
-        channel.registerMessage(0, TraceQueryRequestPacket::class.java, TraceQueryRequestPacket::encode, TraceQueryRequestPacket.Companion::decode) { msg, context ->
-            onRequest(msg, context)
-        }
-        channel.registerMessage(1, TraceQueryResponsePacket::class.java, TraceQueryResponsePacket::encode, TraceQueryResponsePacket.Companion::decode) { msg, context ->
-            onResponse(msg, context)
-        }
-        channel.registerMessage(2, TraceAnnotationsSeenPacket::class.java, TraceAnnotationsSeenPacket::encode, TraceAnnotationsSeenPacket.Companion::decode) { msg, context ->
-            onAnnotationsSeen(msg, context)
-        }
-        channel.registerMessage(3, AnnotationCreatePacket::class.java, AnnotationCreatePacket::encode, AnnotationCreatePacket.Companion::decode) { msg, context -> onCreate(msg, context) }
-        channel.registerMessage(4, AnnotationUpdatePacket::class.java, AnnotationUpdatePacket::encode, AnnotationUpdatePacket.Companion::decode) { msg, context -> onUpdate(msg, context) }
-        channel.registerMessage(5, AnnotationDeletePacket::class.java, AnnotationDeletePacket::encode, AnnotationDeletePacket.Companion::decode) { msg, context -> onDelete(msg, context) }
-        channel.registerMessage(6, DeathCaptureRequestPacket::class.java, DeathCaptureRequestPacket::encode, DeathCaptureRequestPacket.Companion::decode) { msg, context -> onDeathCaptureRequest(msg, context) }
-        channel.registerMessage(7, DeathEchoSubmitPacket::class.java, DeathEchoSubmitPacket::encode, DeathEchoSubmitPacket.Companion::decode) { msg, context -> onDeathEchoSubmit(msg, context) }
-        channel.registerMessage(8, AnnotationMutationResultPacket::class.java, AnnotationMutationResultPacket::encode, AnnotationMutationResultPacket.Companion::decode) { msg, context -> onMutationResult(msg, context) }
-        channel.registerMessage(9, AnnotationEchoRequestPacket::class.java, AnnotationEchoRequestPacket::encode, AnnotationEchoRequestPacket.Companion::decode) { msg, context -> onAnnotationEchoRequest(msg, context) }
-        channel.registerMessage(10, AnnotationEchoResponsePacket::class.java, AnnotationEchoResponsePacket::encode, AnnotationEchoResponsePacket.Companion::decode) { msg, context -> onAnnotationEchoResponse(msg, context) }
-        channel.registerMessage(11, TraceTileSnapshotPacket::class.java, TraceTileSnapshotPacket::encode, TraceTileSnapshotPacket.Companion::decode) { msg, context -> onTraceTileSnapshot(msg, context) }
-        channel.registerMessage(12, TraceTileEvictPacket::class.java, TraceTileEvictPacket::encode, TraceTileEvictPacket.Companion::decode) { msg, context -> onTraceTileEvict(msg, context) }
+        val toClient = Optional.of(NetworkDirection.PLAY_TO_CLIENT)
+        val toServer = Optional.of(NetworkDirection.PLAY_TO_SERVER)
+        channel.registerMessage(0, TraceQueryRequestPacket::class.java, TraceQueryRequestPacket::encode, TraceQueryRequestPacket.Companion::decode, ::onRequest, toServer)
+        channel.registerMessage(1, TraceQueryResponsePacket::class.java, TraceQueryResponsePacket::encode, TraceQueryResponsePacket.Companion::decode, ::onResponse, toClient)
+        channel.registerMessage(2, TraceAnnotationsSeenPacket::class.java, TraceAnnotationsSeenPacket::encode, TraceAnnotationsSeenPacket.Companion::decode, ::onAnnotationsSeen, toServer)
+        channel.registerMessage(3, AnnotationCreatePacket::class.java, AnnotationCreatePacket::encode, AnnotationCreatePacket.Companion::decode, ::onCreate, toServer)
+        channel.registerMessage(4, AnnotationUpdatePacket::class.java, AnnotationUpdatePacket::encode, AnnotationUpdatePacket.Companion::decode, ::onUpdate, toServer)
+        channel.registerMessage(5, AnnotationDeletePacket::class.java, AnnotationDeletePacket::encode, AnnotationDeletePacket.Companion::decode, ::onDelete, toServer)
+        channel.registerMessage(6, DeathCaptureRequestPacket::class.java, DeathCaptureRequestPacket::encode, DeathCaptureRequestPacket.Companion::decode, ::onDeathCaptureRequest, toClient)
+        channel.registerMessage(7, DeathEchoSubmitPacket::class.java, DeathEchoSubmitPacket::encode, DeathEchoSubmitPacket.Companion::decode, ::onDeathEchoSubmit, toServer)
+        channel.registerMessage(8, AnnotationMutationResultPacket::class.java, AnnotationMutationResultPacket::encode, AnnotationMutationResultPacket.Companion::decode, ::onMutationResult, toClient)
+        channel.registerMessage(9, AnnotationEchoRequestPacket::class.java, AnnotationEchoRequestPacket::encode, AnnotationEchoRequestPacket.Companion::decode, ::onAnnotationEchoRequest, toServer)
+        channel.registerMessage(10, AnnotationEchoResponsePacket::class.java, AnnotationEchoResponsePacket::encode, AnnotationEchoResponsePacket.Companion::decode, ::onAnnotationEchoResponse, toClient)
+        channel.registerMessage(11, TraceTileSnapshotPacket::class.java, TraceTileSnapshotPacket::encode, TraceTileSnapshotPacket.Companion::decode, ::onTraceTileSnapshot, toClient)
+        channel.registerMessage(12, TraceTileEvictPacket::class.java, TraceTileEvictPacket::encode, TraceTileEvictPacket.Companion::decode, ::onTraceTileEvict, toClient)
         channel.registerMessage(13, TraceTileUnavailablePacket::class.java, TraceTileUnavailablePacket::encode,
-            TraceTileUnavailablePacket.Companion::decode) { msg, context -> onTraceTileUnavailable(msg, context) }
+            TraceTileUnavailablePacket.Companion::decode, ::onTraceTileUnavailable, toClient)
     }
 
     private fun onRequest(msg: TraceQueryRequestPacket, ctx: Supplier<NetworkEvent.Context>) {
@@ -86,17 +89,17 @@ object TracesNetwork {
             val max = net.minecraft.core.BlockPos(pos.x + blockRadius, level.maxBuildHeight - 1, pos.z + blockRadius)
             val runtime = TracesMod.getRuntime(level.server)
             val guidance = runtime.guidance(level).query(sender)
-            val deathData = runtime.deathTraces(level)
+            val deathData = runtime.availableDeathTraces(level)
             val minX = min.x.toDouble(); val maxX = max.x.toDouble()
             val minZ = min.z.toDouble(); val maxZ = max.z.toDouble()
-            val bloodPools = deathData.poolsWithin(minX, maxX, minZ, maxZ)
+            val bloodPools = deathData?.poolsWithin(minX, maxX, minZ, maxZ).orEmpty()
                 .sortedBy {
                     val dx = it.x - (pos.x + 0.5); val dz = it.z - (pos.z + 0.5)
                     dx * dx + dz * dz
                 }
                 .take(TracesConfig.common.maxPayloadBloodPools.get())
                 .map { com.goodcontent.footprintsanddeathechoes.dto.VisibleBloodPoolDto(it.id.toString(), it.ownerName, it.x, it.y, it.z, it.createdAt) }
-            val deathEchoes = deathData.echoesWithin(minX, maxX, minZ, maxZ)
+            val deathEchoes = deathData?.echoesWithin(minX, maxX, minZ, maxZ).orEmpty()
                 .sortedBy {
                     val dx = it.x - (pos.x + 0.5); val dz = it.z - (pos.z + 0.5)
                     dx * dx + dz * dz
@@ -187,7 +190,12 @@ object TracesNetwork {
         val context = ctx.get()
         val sender = context.sender ?: return
         context.enqueueWork {
-            val annotations = TracesMod.getRuntime(sender.server).annotations(sender.serverLevel())
+            val level = sender.serverLevel()
+            val active = streamer.subscription(sender.uuid) ?: return@enqueueWork
+            if (!seenAcknowledgementMayApply(msg.generation, msg.dimension, active.generation, active.dimension,
+                    level.dimension().location().toString(), active.connection === sender &&
+                        sender.server.playerList.getPlayer(sender.uuid) === sender)) return@enqueueWork
+            val annotations = TracesMod.getRuntime(sender.server).annotations(level)
             msg.annotations.forEach {
                 val id = runCatching { UUID.fromString(it.id) }.getOrNull() ?: return@forEach
                 annotations.acknowledgeViewed(sender, id, it.revision)
@@ -198,12 +206,13 @@ object TracesNetwork {
 
     private fun onDeathCaptureRequest(msg: DeathCaptureRequestPacket, ctx: Supplier<NetworkEvent.Context>) {
         val context = ctx.get()
+        context.packetHandled = true
+        if (context.direction != NetworkDirection.PLAY_TO_CLIENT) return
         context.enqueueWork {
             DistExecutor.unsafeRunWhenOn(Dist.CLIENT) {
                 Runnable { com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.onDeathConfirmed(msg) }
             }
         }
-        context.packetHandled = true
     }
 
     private fun onDeathEchoSubmit(msg: DeathEchoSubmitPacket, ctx: Supplier<NetworkEvent.Context>) {
@@ -330,13 +339,15 @@ object TracesNetwork {
 
     fun onPlayerLogout(player: net.minecraft.server.level.ServerPlayer) = streamer.logout(player)
 
+    fun onPlayerChangedDimension(player: net.minecraft.server.level.ServerPlayer) = streamer.changedDimension(player)
+
     fun onServerTick(server: net.minecraft.server.MinecraftServer) = streamer.tick(server)
 
     fun onServerStopping() = streamer.clear()
 
-    fun acknowledgeAnnotations(annotations: List<com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto>) {
-        if (annotations.isNotEmpty()) {
-            channel.sendToServer(TraceAnnotationsSeenPacket(annotations.map { SeenAnnotation(it.id, it.revision) }))
+    fun acknowledgeAnnotations(generation: Long, dimension: String, annotations: List<com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto>) {
+        if (annotations.isNotEmpty() && generation > 0 && dimension.isNotBlank()) {
+            channel.sendToServer(TraceAnnotationsSeenPacket(generation, dimension, annotations.take(256).map { SeenAnnotation(it.id, it.revision) }))
         }
     }
 

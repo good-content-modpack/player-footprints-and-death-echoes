@@ -28,9 +28,9 @@ import java.util.UUID
 object TraceObservationNativeServer {
     private val log = LogUtils.getLogger()
     @SubscribeEvent @JvmStatic fun login(event: PlayerEvent.PlayerLoggedInEvent) {
-        if (!java.lang.Boolean.getBoolean("traces.observationFixture")) return
         val player = event.entity as? ServerPlayer ?: return
         val level = player.serverLevel()
+        if (!ObservationFixtureGuard.allows(level)) return
         for (x in -4..14) for (z in -10..2) {
             level.setBlockAndUpdate(BlockPos(x, 100, z), Blocks.SMOOTH_STONE.defaultBlockState())
             for (y in 101..105) level.setBlockAndUpdate(BlockPos(x, y, z), Blocks.AIR.defaultBlockState())
@@ -65,7 +65,9 @@ object TraceObservationNativeClient {
         }
     }
     @SubscribeEvent @JvmStatic fun tick(event: TickEvent.ClientTickEvent) {
-        if (!java.lang.Boolean.getBoolean("traces.observationFixture") || event.phase != TickEvent.Phase.END) return
+        // Two-client qualification is supervised and must not inherit the single-client stop script.
+        if (!java.lang.Boolean.getBoolean("traces.observationFixture") || java.lang.Boolean.getBoolean("traces.observationTwoClients") ||
+            event.phase != TickEvent.Phase.END) return
         val mc = Minecraft.getInstance()
         val player = mc.player ?: return
         if (mc.screen != null || !TracesClientState.hasResponse) return

@@ -4,15 +4,20 @@ import groovy.json.JsonOutput
 
 gradle.projectsEvaluated {
     def project = gradle.rootProject
+    if (project.providers.gradleProperty('tracesObservationFixture').orNull != 'true') {
+        throw new GradleException('Observation exports require the explicitly owned observation fixture profile')
+    }
     def root = project.providers.gradleProperty('tracesFixtureRoot').get()
-    project.tasks.matching { it.name == 'runServer' }.configureEach { workingDir(new File(root, 'server')) }
-    project.tasks.matching { it.name == 'runClient' }.configureEach { workingDir(new File(root, 'client')) }
     project.tasks.register('exportObservationLaunches') {
         dependsOn('prepareRunServer', 'prepareRunClient', 'prepareRunServerCompile', 'prepareRunClientCompile')
         doLast {
             def specs = [:]
             ['runServer', 'runClient'].each { name ->
                 def launch = project.tasks.named(name).get()
+                def expectedDirectory = new File(root, name == 'runServer' ? 'server' : 'client')
+                if (launch.workingDir.absoluteFile != expectedDirectory || expectedDirectory.canonicalFile != expectedDirectory) {
+                    throw new GradleException("Exported ${name} must target its configured fixture directory")
+                }
                 // ForgeGradle materializes tokens inside MinecraftRunTask.exec(), not at configuration.
                 // Use its pinned generator implementation rather than hand-assembling module paths.
                 def config = launch.runConfig.get()
@@ -30,7 +35,13 @@ gradle.projectsEvaluated {
                 def command = [java] + launch.jvmArgs + launch.allJvmArgs + providedJvmArgs + ['-cp', launch.classpath.asPath, launch.mainClass.get()] + launch.args
                 assert command.contains('-Xmx2G') : 'missing native memory bound'
                 assert command.any { it.contains('java.lang.invoke=cpw.mods.securejarhandler') } : 'missing Forge module opens'
-                def environment = launch.environment.collectEntries { key, value -> [(key.toString()): value.toString()] }
+                // JavaExec inherits the entire Gradle environment. Only carry the Forge binding
+                // and the explicit session/platform keys, never copy arbitrary credential variables.
+                def environment = [:]
+                ['MOD_CLASSES', 'DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR', 'WAYLAND_DISPLAY',
+                 'HOME', 'USER', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'PATH'].each { key ->
+                    if (launch.environment.containsKey(key)) environment[key] = launch.environment[key].toString()
+                }
                 assert environment['MOD_CLASSES']?.contains('footprints_and_death_echoes') : 'missing Forge source-set bindings'
                 specs[name] = [command: command, cwd: launch.workingDir.absolutePath, environment: environment]
             }
@@ -55,8 +66,8 @@ gradle.projectsEvaluated {
                 // The old one-client spec is retained for the existing observation runner.
             }
             def output = new File(root, 'launches.json')
-            output.parentFile.mkdirs()
-            output.text = JsonOutput.prettyPrint(JsonOutput.toJson(specs)) + '\n'
+            java.nio.file.Files.writeString(output.toPath(), JsonOutput.prettyPrint(JsonOutput.toJson(specs)) + '\n',
+                    java.nio.file.StandardOpenOption.CREATE_NEW)
             println "Observation launches exported to ${output}"
         }
     }

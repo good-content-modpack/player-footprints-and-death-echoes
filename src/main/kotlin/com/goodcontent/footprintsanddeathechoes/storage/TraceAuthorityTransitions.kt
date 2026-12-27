@@ -10,12 +10,29 @@ internal fun classifyNoteRecovery(
     proposedRevision: Long, previouslyPublished: Boolean,
 ): NoteRecoveryDecision = when (observed) {
     is ShardRead.Present -> when {
-        observed.value.noteReceipts[noteId] == requestId -> NoteRecoveryDecision.COMMITTED
-        observed.value.archiveRevision() >= proposedRevision -> NoteRecoveryDecision.CONFLICT
+        observed.value.archiveRevision() == proposedRevision &&
+            observed.value.noteReceipts[noteId] == requestId -> NoteRecoveryDecision.COMMITTED
+        observed.value.archiveRevision() >= proposedRevision ||
+            observed.value.noteReceipts[noteId] == requestId -> NoteRecoveryDecision.CONFLICT
         else -> NoteRecoveryDecision.RETRY_EXACT
     }
     ShardRead.Absent -> if (previouslyPublished) NoteRecoveryDecision.INDETERMINATE else NoteRecoveryDecision.RETRY_EXACT
     else -> NoteRecoveryDecision.INDETERMINATE
+}
+
+/** Finish admitting owned dirty snapshots before stopping the worker, even if the caller was interrupted. */
+internal fun drainArchiveBeforeShutdown(deadlineNanos: Long, now: () -> Long = System::nanoTime,
+                                       pause: () -> Unit = { Thread.sleep(20) }, step: () -> Boolean): Boolean {
+    var interrupted = Thread.interrupted()
+    try {
+        while (deadlineNanos - now() > 0) {
+            if (step()) return true
+            try { pause() } catch (_: InterruptedException) { interrupted = true }
+        }
+        return false
+    } finally {
+        if (interrupted) Thread.currentThread().interrupt()
+    }
 }
 
 internal fun snapshotCompletionClearsDirty(capturedGeneration: Long, currentGeneration: Long, published: Boolean): Boolean =

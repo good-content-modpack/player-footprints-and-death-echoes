@@ -19,18 +19,11 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qualification"))
 from receipt import candidate, digest
+from observation_authority import (MARKER, attributes, filesums, marker_bytes, owned_root, regular_file,
+                                   require_fresh_world, validate_launch, validate_server_properties, verify_restart)
 
 REPO = Path(__file__).resolve().parents[2]
 ATTEMPTS = REPO / "build/qualification/attempts"
-
-
-def filesums(root):
-    result = {}
-    if root.exists():
-        for path in sorted(root.rglob("*")):
-            if path.is_file() and path.name != "session.lock":
-                result[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return result
 
 
 def stop(process, graceful=False):
@@ -52,8 +45,9 @@ def stop(process, graceful=False):
         process.wait(timeout=10)
 
 
-def launch(spec, log, stdin):
-    return subprocess.Popen(spec["command"], cwd=spec["cwd"], env=spec["environment"],
+def launch(spec, log, stdin, restart=False):
+    environment = {**spec["environment"], "TRACES_OBSERVATION_RESTART": str(restart).lower()}
+    return subprocess.Popen(spec["command"], cwd=spec["cwd"], env=environment,
                             stdin=stdin, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
@@ -64,62 +58,69 @@ def main():
     parser.add_argument("--stage", choices=["initial", "restart"], required=True)
     parser.add_argument("--seconds", type=int, default=600, help="bounded supervised observation window")
     args = parser.parse_args()
-    attempt = args.attempt.resolve(strict=True)
-    if attempt.parent != ATTEMPTS.resolve() or not (attempt / "input.json").is_file():
+    attempt = args.attempt.absolute()
+    if attempt.parent != ATTEMPTS or attempt.resolve() != attempt or not regular_file(attempt / "input.json"):
         parser.error("must use a frozen, repository-local attempt; never point at a valued world")
     frozen = json.loads((attempt / "input.json").read_text())
     if frozen["tier"] != "two-client":
         parser.error("frozen input tier is not two-client")
     if candidate(REPO)["manifestSha256"] != frozen["source"]["manifestSha256"] or digest(Path(frozen["provider"]["path"])) != frozen["provider"]["sha256"]:
         parser.error("source/provider bytes changed after freeze; create a NEW attempt")
-    root = attempt / "native"
-    specs = json.loads((root / "launches.json").read_text())
-    if not {"runServer", "runClientA", "runClientB"}.issubset(specs):
-        parser.error("exported launch requires runServer and TWO independent clients")
-    for name, directory in (("runServer", "server"), ("runClientA", "client-a"), ("runClientB", "client-b")):
-        if Path(specs[name]["cwd"]).resolve() != (root / directory).resolve():
-            parser.error(f"{name} working directory escapes its owned attempt")
-        command = specs[name]["command"]
-        if "--gameDir" in command and (command.index("--gameDir") + 1 >= len(command) or
-                                      Path(command[command.index("--gameDir") + 1]).resolve() != (root / directory).resolve()):
-            parser.error(f"{name} game directory escapes its owned attempt")
-    world = root / "server/world"
-    if frozen["world"] is not None and Path(frozen["world"]).resolve() != world.resolve():
-        parser.error("world path differs from the frozen disposable world")
-    if (any(path.is_symlink() for path in (root, root / "server", root / "client-a", root / "client-b", world, root / "server/server.properties"))
-            or (world.exists() and any(path.is_symlink() for path in world.rglob("*")))):
-        parser.error("qualification processes/world must not be reached through a symlink")
-    server_properties = root / "server/server.properties"
-    if args.stage == "initial" and world.exists():
-        parser.error("initial stage refuses existing world; retain it under its original attempt")
-    if args.stage == "restart" and (not (world / "level.dat").is_file() or not (attempt / "initial-evidence.json").is_file()):
-        parser.error("restart requires same prior disposable v4 world and initial evidence")
-    if not server_properties.is_file() or "online-mode=false" not in server_properties.read_text().splitlines() or "level-name=world" not in server_properties.read_text().splitlines():
-        parser.error("prepare dedicated offline-only server.properties with online-mode=false and level-name=world")
     if args.seconds not in range(30, 3601):
         parser.error("observation seconds must be between 30 and 3600")
-    if specs["runClientA"]["cwd"] == specs["runClientB"]["cwd"]:
-        parser.error("clients must have separate working directories")
     output = attempt / f"{args.stage}-evidence.json"
-    if output.exists() or any((attempt / f"{args.stage}-{name}.log").exists() for name in ("server", "client-a", "client-b")):
-        parser.error("cannot overwrite stage evidence; freeze a new attempt for a rerun")
-    for name in ("runServer", "runClientA", "runClientB"):
-        Path(specs[name]["cwd"]).mkdir(parents=True, exist_ok=True)
-    launch_hash = digest(root / "launches.json")
-    if args.stage == "restart" and json.loads((attempt / "initial-evidence.json").read_text())["launchSha256"] != launch_hash:
-        parser.error("restart command changed after initial run")
+    try:
+        root = owned_root(attempt / "native", REPO)
+        launch_path = root / "launches.json"
+        if not regular_file(launch_path):
+            raise ValueError("launch export is not a regular file")
+        launch_bytes = launch_path.read_bytes()
+        specs = json.loads(launch_bytes)
+        launch_hash = hashlib.sha256(launch_bytes).hexdigest()
+        world = root / "server/world"
+        if frozen["world"] is not None and Path(frozen["world"]) != world:
+            raise ValueError("world path differs from the frozen disposable world")
+        server_properties = root / "server/server.properties"
+        port = validate_server_properties(server_properties, "world")
+        properties_hash = digest(server_properties)
+        for name, directory in (("runServer", "server"), ("runClientA", "client-a"), ("runClientB", "client-b")):
+            validate_launch(specs[name], root / directory, name == "runServer", root, port, two_clients=True)
+        marker = root / "server" / MARKER
+        expected_marker = marker_bytes(root, "world", port)
+        if args.stage == "initial":
+            require_fresh_world(world)
+            before = {}
+        else:
+            prior = attempt / "initial-evidence.json"
+            if not regular_file(prior) or not regular_file(marker):
+                raise ValueError("restart requires initial evidence and the original fixture marker")
+            with marker.open("rb") as stream:
+                if stream.read(len(expected_marker) + 1) != expected_marker:
+                    raise ValueError("restart marker differs from the original attempt")
+            before = verify_restart(world, json.loads(prior.read_text()), launch_hash,
+                                    frozen["source"]["manifestSha256"], properties_hash)
+        if attributes(output) is not None or any(attributes(attempt / f"{args.stage}-{name}.log") is not None
+                                                   for name in ("server", "client-a", "client-b")):
+            raise ValueError("cannot overwrite stage evidence; freeze a new attempt for a rerun")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.error(str(error))
+    for name in ("runClientA", "runClientB"):
+        Path(specs[name]["cwd"]).mkdir(exist_ok=True)
+    if args.stage == "initial":
+        with marker.open("xb") as stream:
+            stream.write(expected_marker)
     receipt = {"status": "inconclusive", "stage": args.stage, "launchSha256": launch_hash,
                "scope": "two actual client processes, NOT visual or gameplay acceptance",
                "approvalReference": args.approval_reference, "sourceManifest": frozen["source"]["manifestSha256"],
                "startedUtc": datetime.now(timezone.utc).isoformat(), "world": str(world),
-               "beforeWorldFiles": filesums(world), "clients": {}}
+               "serverPropertiesSha256": properties_hash, "beforeWorldFiles": before, "clients": {}}
     server = None
     clients = []
     try:
         with (attempt / f"{args.stage}-server.log").open("x") as sl, \
              (attempt / f"{args.stage}-client-a.log").open("x") as al, \
              (attempt / f"{args.stage}-client-b.log").open("x") as bl:
-            server = launch(specs["runServer"], sl, subprocess.PIPE)
+            server = launch(specs["runServer"], sl, subprocess.PIPE, restart=args.stage == "restart")
             deadline = time.monotonic() + 360
             while "Done (" not in (attempt / f"{args.stage}-server.log").read_text(errors="replace"):
                 if server.poll() is not None:
@@ -127,8 +128,8 @@ def main():
                 if time.monotonic() > deadline:
                     raise TimeoutError("server startup exceeded 360s")
                 time.sleep(1)
-            clients = [launch(specs["runClientA"], al, subprocess.DEVNULL),
-                       launch(specs["runClientB"], bl, subprocess.DEVNULL)]
+            clients.append(launch(specs["runClientA"], al, subprocess.DEVNULL))
+            clients.append(launch(specs["runClientB"], bl, subprocess.DEVNULL))
             end = time.monotonic() + args.seconds
             while time.monotonic() < end:
                 if server.poll() is not None or any(client.poll() is not None for client in clients):
@@ -149,6 +150,14 @@ def main():
             for name, client in zip(("client-a", "client-b"), clients)
         }
         receipt["afterWorldFiles"] = filesums(world)
+        # Vanilla saves effective server settings during startup; bind restart to
+        # that post-stop file, not the raw prelaunch template it may have replaced.
+        try:
+            if validate_server_properties(server_properties, "world") != port:
+                raise ValueError("post-stop server port differs from the prepared fixture")
+            receipt["afterServerPropertiesSha256"] = digest(server_properties)
+        except (OSError, ValueError) as error:
+            receipt.update(status="inconclusive", settingsError=str(error))
         receipt["endedUtc"] = datetime.now(timezone.utc).isoformat()
         if len(clients) != 2 or server is None or server.returncode != 0:
             receipt["status"] = "inconclusive"

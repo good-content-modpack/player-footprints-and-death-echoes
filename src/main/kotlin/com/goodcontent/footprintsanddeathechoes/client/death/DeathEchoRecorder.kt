@@ -23,7 +23,6 @@ import net.minecraftforge.eventbus.api.EventPriority
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.fml.common.Mod
 import org.slf4j.LoggerFactory
-import java.util.UUID
 import kotlin.math.PI
 import com.goodcontent.footprintsanddeathechoes.logic.AnnotationClipTools
 import com.goodcontent.footprintsanddeathechoes.logic.AnnotationEchoValidation
@@ -32,48 +31,25 @@ import com.goodcontent.footprintsanddeathechoes.logic.ClipAnchor
 @Mod.EventBusSubscriber(modid = TracesMod.MOD_ID, value = [Dist.CLIENT], bus = Mod.EventBusSubscriber.Bus.FORGE)
 object DeathEchoRecorder {
     private val log = LoggerFactory.getLogger(DeathEchoRecorder::class.java)
-    private val rollingFrames = com.goodcontent.footprintsanddeathechoes.echo.RollingPoseBuffer<AbsoluteFrame>(EchoClip.SAMPLE_RATE * RECORDING_SECONDS)
+    private val session = PoseCaptureSession<AbsoluteFrame>(EchoClip.SAMPLE_RATE * RECORDING_SECONDS) {
+        log.warn("Gesture capture callback failed", it)
+    }
     private var activePlayer: AbstractClientPlayer? = null
     private var capturedBones: FloatArray? = null
-    private var lastSampleGameTime = Long.MIN_VALUE
-    private var currentPlayer: UUID? = null
-    private var currentDimension: String? = null
-    private var selectedCapture: SelectedCapture? = null
 
     @SubscribeEvent
     @JvmStatic
     fun onRenderLevel(event: RenderLevelStageEvent) {
         if (event.stage != RenderLevelStageEvent.Stage.AFTER_PARTICLES) return
         val mc = Minecraft.getInstance()
-        val player = mc.player ?: return clearIfDisconnected()
-        val level = mc.level ?: return clearIfDisconnected()
-        val dimension = level.dimension().location().toString()
-        if (currentPlayer != player.uuid || currentDimension != dimension) {
-            rollingFrames.clear()
-            currentPlayer = player.uuid
-            currentDimension = dimension
-            lastSampleGameTime = Long.MIN_VALUE
-        }
-        if (!player.isAlive || level.gameTime == lastSampleGameTime) return
-        lastSampleGameTime = level.gameTime
-        val channels = captureBones(player, event.partialTick) ?: return
-        rollingFrames.add(
-            AbsoluteFrame(
-                gameTime = level.gameTime,
-                position = player.getPosition(event.partialTick),
+        if (!observeClientContext(mc)) return
+        val player = mc.player ?: return
+        val level = mc.level ?: return
+        session.sample(level.gameTime) {
+            val channels = captureBones(player, event.partialTick) ?: return@sample null
+            AbsoluteFrame(position = player.getPosition(event.partialTick),
                 bodyYaw = radians(lerpDegrees(event.partialTick, player.yBodyRotO, player.yBodyRot)),
-                headYaw = radians(lerpDegrees(event.partialTick, player.yHeadRotO, player.yHeadRot)),
-                channels = channels,
-            ),
-        )
-        selectedCapture?.let { capture ->
-            val latest = rollingFrames.snapshot().last()
-            capture.frames += latest.copy(channels = latest.channels.copyOf())
-            if (capture.frames.size >= EchoClip.SAMPLE_RATE * RECORDING_SECONDS) {
-                selectedCapture = null
-                runCatching { encodeAnnotation(capture.frames, ClipAnchor.START, trim = true) }
-                    .fold(capture.complete, capture.fail)
-            }
+                headYaw = radians(lerpDegrees(event.partialTick, player.yHeadRotO, player.yHeadRot)), channels = channels)
         }
     }
 
@@ -85,7 +61,10 @@ object DeathEchoRecorder {
     }
 
     fun onDeathConfirmed(request: DeathCaptureRequestPacket) {
-        val snapshot = rollingFrames.snapshot().takeLast(EchoClip.SAMPLE_RATE * RECORDING_SECONDS)
+        val mc = Minecraft.getInstance()
+        if (!observeClientContext(mc)) return
+        // Detach and consume this life before encoding, network work or UI callbacks.
+        val snapshot = session.consumeDeath()
         if (snapshot.isEmpty()) {
             log.warn("TRACES_DEATH_ECHO_SKIPPED reason=no_rolling_frames nonce={}", request.nonce)
             return
@@ -96,9 +75,8 @@ object DeathEchoRecorder {
         }
         runCatching {
             TracesNetwork.submitDeathEcho(DeathEchoSubmitPacket(request.nonce, encoded))
-            rollingFrames.clear()
             log.info("TRACES_DEATH_ECHO_SUBMITTED camera={} bytes={} nonce={}",
-                Minecraft.getInstance().options.cameraType.name.lowercase(), encoded.size, request.nonce)
+                mc.options.cameraType.name.lowercase(), encoded.size, request.nonce)
         }.onFailure {
             log.warn("TRACES_DEATH_ECHO_SKIPPED reason=submit_failed nonce={}", request.nonce, it)
         }
@@ -116,15 +94,27 @@ object DeathEchoRecorder {
         return EchoClipCodec.encodeQuantized(EchoClip(EchoEncoding.BONE, EchoClip.SAMPLE_RATE, intArrayOf(), relativeFrames))
     }
 
-    internal fun bufferedFrameCount(): Int = rollingFrames.size
+    internal fun bufferedFrameCount(): Int = session.size
 
-    fun freezeRecentAnnotationClip(): ByteArray = encodeAnnotation(
-        rollingFrames.snapshot().takeLast(EchoClip.SAMPLE_RATE * RECORDING_SECONDS), ClipAnchor.END, trim = false,
-    )
+    fun freezeRecentAnnotationClip(): ByteArray {
+        require(observeClientContext(Minecraft.getInstance())) { "no connected rendering session" }
+        return encodeAnnotation(session.snapshot(), ClipAnchor.END, trim = false)
+    }
 
     fun captureSelectedEmote(complete: (ByteArray) -> Unit, fail: (Throwable) -> Unit) {
-        require(selectedCapture == null) { "another gesture capture is already running" }
-        selectedCapture = SelectedCapture(mutableListOf(), complete, fail)
+        require(observeClientContext(Minecraft.getInstance())) { "no connected rendering session" }
+        session.beginSelection({ frames -> runCatching { encodeAnnotation(frames, ClipAnchor.START, trim = true) }.fold(complete, fail) }, fail)
+    }
+
+    internal fun observeClientContext(mc: Minecraft): Boolean {
+        if (!mc.isSameThread) return false
+        return session.observe(mc.connection, mc.level, mc.player, mc.player?.isAlive == true)
+    }
+
+    internal fun disconnect() {
+        val mc = Minecraft.getInstance()
+        if (!mc.isSameThread) { mc.execute { disconnect() }; return }
+        session.observe(null, null, null, false)
     }
 
     private fun encodeAnnotation(frames: List<AbsoluteFrame>, anchor: ClipAnchor, trim: Boolean): ByteArray {
@@ -175,15 +165,6 @@ object DeathEchoRecorder {
         output[offset + 6] = part.xScale; output[offset + 7] = part.yScale; output[offset + 8] = part.zScale
     }
 
-    private fun clearIfDisconnected() {
-        rollingFrames.clear()
-        currentPlayer = null
-        currentDimension = null
-        lastSampleGameTime = Long.MIN_VALUE
-        selectedCapture?.fail?.invoke(IllegalStateException("gesture capture was interrupted"))
-        selectedCapture = null
-    }
-
     private fun lerpDegrees(amount: Float, from: Float, to: Float): Float {
         var delta = (to - from) % 360f
         if (delta < -180f) delta += 360f
@@ -194,17 +175,10 @@ object DeathEchoRecorder {
     private fun radians(degrees: Float): Float = degrees * (PI.toFloat() / 180f)
 
     private data class AbsoluteFrame(
-        val gameTime: Long,
         val position: Vec3,
         val bodyYaw: Float,
         val headYaw: Float,
         val channels: FloatArray,
-    )
-
-    private data class SelectedCapture(
-        val frames: MutableList<AbsoluteFrame>,
-        val complete: (ByteArray) -> Unit,
-        val fail: (Throwable) -> Unit,
     )
 
     private const val RECORDING_SECONDS = 3

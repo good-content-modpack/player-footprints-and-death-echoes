@@ -105,6 +105,7 @@ object TracesClientRenderer {
         val mc = Minecraft.getInstance()
         val level = mc.level ?: return
         val player = mc.player ?: return
+        TracesClientState.invalidateOtherDimension(level.dimension().location().toString())
         val camera = event.camera
         val distance = TracesConfig.client.maxRenderDistance.get().toDouble() * 16.0
         val nowMillis = net.minecraft.Util.getMillis()

@@ -43,6 +43,18 @@ class CampaignTracesTest {
         } finally { buf.release() }
     }
 
+    @Test fun `publication preflight matches visible geometry and preserves a legitimate zero time`() {
+        val good = CampaignTraces.packApproach(path)!!
+        assertArrayEquals(path.map(BlockPos::asLong).toLongArray(), good)
+        assertNull(CampaignTraces.packApproach(listOf(path.first(), path.last())))
+        assertNull(CampaignTraces.packApproach(listOf(BlockPos(1 shl 25, 0, 0), BlockPos((1 shl 25) + 1, 0, 0))))
+        assertNull(CampaignTraces.packApproach(listOf(BlockPos.ZERO, BlockPos(1, 2, 0))))
+        val saved = CampaignTraces.snapshot(dimension, 0L, good)
+        assertEquals(0L, CampaignTraces.visible(saved, dimension, path[1], 16)!!.createdAt)
+        saved.putInt("time", 0)
+        assertNull(CampaignTraces.visible(saved, dimension, path[1], 16))
+    }
+
     @Test fun `chevrons turn with path and endpoint bars remain distinct`() {
         val route = CampaignApproach(100, listOf(
             CampaignMark(path[0], Direction.EAST, CampaignMark.Kind.ORIGIN),

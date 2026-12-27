@@ -18,7 +18,7 @@ object TraceSupportResolver {
         if (!point.x.isFinite() || !point.y.isFinite() || !point.z.isFinite()) return null
         val x = floor(point.x).toInt()
         val z = floor(point.z).toInt()
-        val startY = floor(point.y + 0.25).toInt().coerceIn(level.minBuildHeight, level.maxBuildHeight - 1)
+        val startY = floor(point.y + STEP_TOLERANCE).toInt().coerceIn(level.minBuildHeight, level.maxBuildHeight - 1)
         val localX = point.x - x
         val localZ = point.z - z
         // Player-traces runs from player-tick hooks. Never turn a telemetry lookup into a
@@ -30,11 +30,15 @@ object TraceSupportResolver {
             val state = chunk.getBlockState(blockPos)
             if (state.isAir) continue
             val shape = state.getCollisionShape(level, blockPos, CollisionContext.empty())
-            val top = shape.toAabbs().asSequence()
-                .filter { localX >= it.minX - EPSILON && localX <= it.maxX + EPSILON }
-                .filter { localZ >= it.minZ - EPSILON && localZ <= it.maxZ + EPSILON }
-                .maxOfOrNull { it.maxY }
-                ?: continue
+            var top = Double.NEGATIVE_INFINITY
+            shape.forAllBoxes { minX, _, minZ, maxX, maxY, maxZ ->
+                if (localX >= minX - EPSILON && localX <= maxX + EPSILON &&
+                    localZ >= minZ - EPSILON && localZ <= maxZ + EPSILON &&
+                    blockPos.y + maxY <= point.y + STEP_TOLERANCE + EPSILON) {
+                    top = maxOf(top, maxY)
+                }
+            }
+            if (!top.isFinite()) continue
             return ResolvedTraceSurface(
                 Vec3(point.x, blockPos.y + top + SURFACE_OFFSET, point.z),
                 TraceSupport(blockPos.immutable(), BuiltInRegistries.BLOCK.getKey(state.block)),
@@ -44,5 +48,6 @@ object TraceSupportResolver {
     }
 
     private const val EPSILON = 1.0e-6
+    private const val STEP_TOLERANCE = 0.25
     private const val SURFACE_OFFSET = 0.012
 }

@@ -54,6 +54,7 @@ object TracesClientHandlers {
         // Rail Beetle and other vehicle controls own input while mounted; do not
         // consume their shared key context or leave a trace action latched.
         if (!inputContextAvailable(mc)) return
+        mc.level?.let { TracesClientState.invalidateOtherDimension(it.dimension().location().toString()) }
         if (TracesClientConfig.revealToggle.consumeClick()) {
             TracesClientState.toggleOverlay()
             cooldown = 0
@@ -109,6 +110,8 @@ object TracesClientHandlers {
     fun onClientTick(_event: TickEvent.ClientTickEvent) {
         if (_event.phase != TickEvent.Phase.END) return
         val mc = Minecraft.getInstance()
+        com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.observeClientContext(mc)
+        if (mc.level?.let { TracesClientState.invalidateOtherDimension(it.dimension().location().toString()) } == true) cooldown = 0
         AnnotationDrafts.observeContext()
         TraceSightOverlayRenderer.updateTarget(
             TracesClientState.overlayEnabled && mc.level != null && mc.player != null && mc.screen == null,
@@ -134,6 +137,7 @@ object TracesClientHandlers {
     @SubscribeEvent
     @JvmStatic
     fun onLogout(_event: ClientPlayerNetworkEvent.LoggingOut) {
+        com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.disconnect()
         TracesClientState.clearTraceTiles()
         AnnotationDrafts.disconnect()
         TraceObservations.reset()

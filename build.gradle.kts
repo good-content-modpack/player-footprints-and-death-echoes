@@ -1,3 +1,7 @@
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.util.UUID
 
 plugins {
@@ -11,7 +15,44 @@ val visualValidationRun = providers.gradleProperty("tracesVisual").orNull == "tr
 val shaderCompatibilityValidation = providers.gradleProperty("tracesShaderCompat").orNull == "true"
 val observationFixture = providers.gradleProperty("tracesObservationFixture").orNull == "true"
 val observationRunDir = providers.gradleProperty("tracesRunDir").orNull
+val observationTwoClients = providers.gradleProperty("tracesTwoClients").orNull == "true"
+val observationPort = providers.gradleProperty("tracesFixturePort").getOrElse("25585")
+val observationRoot = if (observationFixture) {
+    require(observationRunDir == null && !visualValidationRun) { "Observation requires its own fixture root, not tracesRunDir or tracesVisual" }
+    require(observationPort.toIntOrNull()?.takeIf { it in 1..65535 }?.toString() == observationPort) { "Invalid observation port" }
+    val root = Path.of(providers.gradleProperty("tracesFixtureRoot").orNull ?: error("Missing -PtracesFixtureRoot"))
+    val attempts = layout.buildDirectory.dir("qualification/attempts").get().asFile.toPath().toAbsolutePath().normalize()
+    require(root.isAbsolute && root == root.normalize() && root.fileName.toString() == "native" &&
+        root.parent?.parent == attempts && UUID.fromString(root.parent.fileName.toString()).toString() == root.parent.fileName.toString() &&
+        Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) && root.toRealPath() == root) {
+        "Observation must use a real, allocated $attempts/<uuid>/native"
+    }
+    for (name in listOf("server", "client", "client-a", "client-b")) {
+        val working = root.resolve(name)
+        require(working.toFile().canonicalFile == working.toFile() &&
+            (!Files.exists(working, LinkOption.NOFOLLOW_LINKS) || Files.isDirectory(working, LinkOption.NOFOLLOW_LINKS))) {
+            "Observation directory must not alias another world: $working"
+        }
+    }
+    root
+} else null
 val echoPrototypeEnabled = providers.gradleProperty("tracesModCacheDir").isPresent
+
+fun requestedVisualRun(): Path {
+    val run = Path.of(providers.gradleProperty("tracesVisualRunDir").orNull
+        ?: error("Specify an allocated -PtracesVisualRunDir under build/visual-validation/attempt-*/run"))
+    val attempts = layout.buildDirectory.dir("visual-validation").get().asFile.toPath().toAbsolutePath().normalize()
+    require(run.isAbsolute && run == run.normalize() && run.fileName.toString() == "run" &&
+        run.parent?.parent == attempts && Regex("attempt-[A-Za-z0-9]{10}").matches(run.parent.fileName.toString())) {
+        "Visual validation must use a unique attempt under $attempts"
+    }
+    return run
+}
+
+val visualRun = if (visualValidationRun) {
+    require(!observationFixture && observationRunDir == null) { "Visual validation cannot use an observation run directory" }
+    requestedVisualRun()
+} else null
 
 base {
     archivesName.set("player-footprints-and-death-echoes")
@@ -116,15 +157,17 @@ minecraft {
 
     runs {
         val baseClient = create("client") {
-            workingDirectory(project.file(observationRunDir ?: if (visualValidationRun) "build/visual-run" else "run"))
-            if (observationFixture) {
+            workingDirectory(visualRun?.toFile() ?: observationRoot?.resolve("client")?.toFile() ?: project.file(observationRunDir ?: "run"))
+            if (observationRoot != null) {
                 property("traces.observationFixture", "true")
+                property("traces.observationTwoClients", observationTwoClients.toString())
                 jvmArgs("-Xmx2G", "-XX:ActiveProcessorCount=2")
-                args("--quickPlayMultiplayer", "127.0.0.1:${providers.gradleProperty("tracesFixturePort").getOrElse("25585")}", "--width", "1280", "--height", "720")
+                args("--quickPlayMultiplayer", "127.0.0.1:$observationPort", "--width", "1280", "--height", "720")
             }
             if (visualValidationRun) {
                 args("--quickPlaySingleplayer", "Traces Visual", "--width", "1280", "--height", "720")
                 property("traces.visualValidation", "true")
+                property("traces.visualFixtureRun", checkNotNull(visualRun).toString())
             }
             if (shaderCompatibilityValidation) {
                 property("mixin.env.remapRefMap", "true")
@@ -157,9 +200,11 @@ minecraft {
         }
 
         create("server") {
-            workingDirectory(project.file(observationRunDir ?: "run"))
-            if (observationFixture) {
+            workingDirectory(observationRoot?.resolve("server")?.toFile() ?: project.file(observationRunDir ?: "run"))
+            if (observationRoot != null) {
                 property("traces.observationFixture", "true")
+                property("traces.observationFixtureRoot", observationRoot.toString())
+                property("traces.observationTwoClients", observationTwoClients.toString())
                 jvmArgs("-Xmx2G", "-XX:ActiveProcessorCount=2")
             }
             args("--nogui")
@@ -255,14 +300,22 @@ tasks {
         dependsOn("verifyFast", "verifyNativeDiagnostics")
     }
 
-    register<Sync>("prepareVisualValidation") {
+    register("prepareVisualValidation") {
         group = "verification"
-        description = "Create an isolated, trace-clean headed visual validation run"
-        from("run/saves/New World")
-        into(layout.buildDirectory.dir("visual-run/saves/Traces Visual"))
-        exclude("session.lock", "data/traces/**")
+        description = "Create a new, trace-clean visual validation attempt; never reuses a destination"
         doLast {
-            val runDir = layout.buildDirectory.dir("visual-run").get().asFile
+            val run = requestedVisualRun()
+            require(run.parent.toRealPath() == run.parent) { "Visual attempt parent may not use an alias" }
+            Files.createDirectory(run) // CREATE_NEW semantics; never copy into an existing run.
+            val runDir = run.toFile()
+            val world = run.resolve("saves/Traces Visual")
+            project.copy {
+                from("run/saves/New World")
+                into(world.toFile())
+                exclude("session.lock", ".traces-disposable-fixture", "data/traces/**", "data/footprints_and_death_echoes/**",
+                    "data/footprints_and_death_echoes_death_traces.dat*", "data/footprints_and_death_echoes_annotation_updates.dat*")
+            }
+            check(Files.isRegularFile(world.resolve("level.dat"), LinkOption.NOFOLLOW_LINKS)) { "Missing visual fixture source level.dat" }
             val clientConfig = runDir.resolve("config/traces-client.toml")
             clientConfig.parentFile.mkdirs()
             clientConfig.writeText("""
@@ -288,8 +341,24 @@ tasks {
                 devVisualFixture = true
                 maxPayloadTraces = 4096
             """.trimIndent() + "\n")
+            Files.writeString(world.resolve(".traces-disposable-fixture"), "traces-visual-fixture-v1\n${run.parent.fileName}\n",
+                StandardOpenOption.CREATE_NEW)
         }
     }
+}
+
+tasks.matching { it.name == "runClient" && visualValidationRun }.configureEach {
+    doFirst {
+        val run = checkNotNull(visualRun)
+        val world = run.resolve("saves/Traces Visual")
+        check(world.toRealPath() == world && Files.isRegularFile(world.resolve(".traces-disposable-fixture"), LinkOption.NOFOLLOW_LINKS)) {
+            "Run prepareVisualValidation for this attempt before launching the client"
+        }
+    }
+}
+
+tasks.matching { observationFixture && it.name in setOf("runServer", "runClient", "runEchoPrototypeClient") }.configureEach {
+    doFirst { error("Export observation launches and use the runner's disposable world and loopback preflight") }
 }
 
 val stageRuntimeJar by tasks.registering(Copy::class) {
