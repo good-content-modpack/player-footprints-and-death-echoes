@@ -18,13 +18,18 @@ internal data class StorageOutageFrontier(
     val rejectedAnnotations: Long,
     val affectedShards: Set<TraceShardId>,
     val deferredByKind: Map<Kind, Long> = emptyMap(),
+    val writeAdmissionPaused: Boolean = false,
 ) {
     enum class Kind { CAPTURE, ANNOTATION, EVENT_REMOVAL, EROSION, SEEN_STATE, READ }
 }
 
 internal object StorageOutageStatus {
-    fun format(frontier: StorageOutageFrontier): String =
-        "storage outage: rejected captures=${frontier.rejectedCaptures} annotations=${frontier.rejectedAnnotations} " +
-            "affected regions=${frontier.affectedShards.size}; unsaved footprints may be lost on crash; " +
-            "unavailable archive data must not be treated as empty"
+    fun format(frontier: StorageOutageFrontier): String {
+        val regions = frontier.affectedShards.size
+        val history = "historical rejections: captures=${frontier.rejectedCaptures} annotations=${frontier.rejectedAnnotations}"
+        if (regions == 0 && !frontier.writeAdmissionPaused) return "no active storage outage; $history"
+        val paused = if (frontier.writeAdmissionPaused) "; write admission is paused" else ""
+        return "active storage outage: affected regions=$regions$paused; $history; " +
+            "unsaved footprints may be lost on crash; unavailable archive data must not be treated as empty"
+    }
 }

@@ -10,6 +10,7 @@ object DeathEchoValidation {
         require(encoded.size in 1..DeathEchoRecord.MAX_ENCODED_ECHO_BYTES) { "death echo payload is too large" }
         val clip = EchoClipCodec.decodeQuantized(encoded)
         require(clip.encoding == EchoEncoding.BONE) { "automatic death echoes must use bone encoding" }
+        clip.validateBoneTransforms()
         require(clip.sampleRate == EchoClip.SAMPLE_RATE && clip.frames.size in 1..MAX_DEATH_FRAMES) {
             "automatic death echo duration is invalid"
         }

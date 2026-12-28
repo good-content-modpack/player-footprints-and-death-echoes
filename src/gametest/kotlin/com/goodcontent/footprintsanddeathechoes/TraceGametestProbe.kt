@@ -120,6 +120,13 @@ object TraceGametestProbe {
     }
 
     /** Wait for the actual asynchronous archive discovery/read; never block the server thread. */
+    private val nativeProbeLogger = org.slf4j.LoggerFactory.getLogger(TraceGametestProbe::class.java)
+
+    private fun pass(helper: GameTestHelper, case: String) {
+        helper.succeed()
+        nativeProbeLogger.info("TRACES_NATIVE_TEST_PASS case={}", case)
+    }
+
     private fun awaitReadable(helper: GameTestHelper, storage: TraceStorageManager, position: BlockPos, done: () -> Unit) {
         fun poll(remaining: Int) {
             val readable = try {
@@ -180,7 +187,10 @@ object TraceGametestProbe {
         helper.assertTrue(potential.serverShare == 1f / potential.serverSurvivingStrength && potential.regionalShare == 3f / potential.serverSurvivingStrength, "shares use server denominator")
         val reports = mutableListOf<String>()
         val player = object : ServerPlayer(level.server, level, GameProfile(UUID.randomUUID(), "probe-reader")) {
+            // This synthetic player has no network connection to receive cooldown synchronization.
+            override fun createItemCooldowns() = net.minecraft.world.item.ItemCooldowns()
             override fun displayClientMessage(component: net.minecraft.network.chat.Component, actionBar: Boolean) {
+                helper.assertTrue(!actionBar, "probe report must arrive in wrapped private chat")
                 reports += component.string
             }
         }
@@ -193,9 +203,11 @@ object TraceGametestProbe {
         helper.assertTrue(result.result.consumesAction() && result.`object` === stack, "probe returns the same held stack")
         helper.assertTrue(net.minecraft.world.item.ItemStack.matches(stack, savedStack), "probe must not consume or alter its stack")
         helper.assertTrue(reports.size == 1 && reports.single().contains("local=1.0, region=3.0, server=${potential.serverSurvivingStrength}"), "actual item reports query totals")
+        stack.item.use(level, player, net.minecraft.world.InteractionHand.MAIN_HAND)
+        helper.assertTrue(reports.size == 1, "actual item cooldown suppresses immediate repeat")
         helper.assertTrue(query.trafficPotential(level, origin) == potential, "query and probe must not alter totals")
         helper.assertTrue(positions.map { storage.traceTileSnapshot(it.x shr 4, it.z shr 4) } == before, "query and probe must not mutate shard records/revisions")
-        helper.succeed()
+        pass(helper, "footTrafficProbeIsReadOnly")
         }
         verifyWhenReady(120)
     }
@@ -206,8 +218,12 @@ object TraceGametestProbe {
             EchoClip.SAMPLE_RATE,
             intArrayOf(),
             listOf(
-                EchoFrame(EchoRoot(0f, 0f, 0f, 0f, 0f), FloatArray(EchoClip.BONE_CHANNEL_COUNT)),
-                EchoFrame(EchoRoot(0.25f, 0f, 0f, 0.1f, 0.1f), FloatArray(EchoClip.BONE_CHANNEL_COUNT) { 0.05f }),
+                EchoFrame(EchoRoot(0f, 0f, 0f, 0f, 0f), FloatArray(EchoClip.BONE_CHANNEL_COUNT) {
+                    if (it % EchoClip.CHANNELS_PER_BONE >= 6) 1f else 0f
+                }),
+                EchoFrame(EchoRoot(0.25f, 0f, 0f, 0.1f, 0.1f), FloatArray(EchoClip.BONE_CHANNEL_COUNT) {
+                    if (it % EchoClip.CHANNELS_PER_BONE >= 6) 1f else 0.05f
+                }),
             ),
         ),
     )
@@ -251,7 +267,7 @@ object TraceGametestProbe {
                     val loaded = reader.queryTraces(boundsMin, boundsMax)
                     helper.assertTrue(loaded.isNotEmpty(), "loaded trace batch size=${loaded.size}, ids=${loaded.map { it.id }}")
                     helper.assertTrue(loaded.any { it.id == traceId }, "trace should persist across storage manager reload")
-                    helper.succeed()
+                    pass(helper, "persistenceSurvivesRestart")
                 } finally { reader.close() }
             }
         }
@@ -262,31 +278,53 @@ object TraceGametestProbe {
     fun waterErasesTraces(helper: GameTestHelper) {
         val level = helper.level
         val storage = TraceStorageManager(level, TracesConfig.common)
-        val trace = FootTrace(
-            id = UUID.randomUUID(),
-            levelKey = level.dimension().location().toString(),
-            blockPos = BlockPos(600, 64, 600),
-            movementClass = MovementClass.WALK,
-            strength = 1.0f,
-            sequenceId = UUID.randomUUID(),
-            sequenceIndex = 1,
-            createdAt = 1,
-            sequenceEpoch = 1,
-            surviving = true,
-            sourcePlayerInternal = UUID.randomUUID(),
-            support = TraceSupport(BlockPos(600, 63, 600), ResourceLocation("minecraft", "stone")),
-        )
-
-        awaitReadable(helper, storage, trace.blockPos) {
-            try {
-                helper.assertTrue(storage.addFootTrace(trace), "ready archive accepted native footprint")
-                storage.tickFlush()
-                helper.assertTrue(storage.queryTraces(trace.blockPos, trace.blockPos).isNotEmpty(), "precondition: trace written")
-
-                ErosionService(storage, TracesConfig.common).onFluidTick(trace.blockPos)
-                helper.assertTrue(storage.queryTraces(trace.blockPos, trace.blockPos).isEmpty(), "water should remove nearby traces")
-                helper.succeed()
-            } finally { storage.close() }
+        val erosion = ErosionService(storage, TracesConfig.common)
+        val source = helper.absolutePos(BlockPos(2, 2, 3))
+        val flow = source.east()
+        val solid = flow.south(2)
+        val changed = linkedMapOf<BlockPos, net.minecraft.world.level.block.state.BlockState>()
+        fun set(pos: BlockPos, state: net.minecraft.world.level.block.state.BlockState) {
+            changed.putIfAbsent(pos, level.getBlockState(pos)); level.setBlockAndUpdate(pos, state)
+        }
+        fun cleanup() {
+            try { changed.entries.toList().asReversed().forEach { (pos, state) -> level.setBlockAndUpdate(pos, state) } }
+            finally { storage.close() }
+        }
+        awaitReadable(helper, storage, flow) {
+            awaitReadable(helper, storage, solid) {
+                try {
+                    val now = level.gameTime
+                    fun footprint(pos: BlockPos) = FootTrace(UUID.randomUUID(), level.dimension().location().toString(), pos,
+                        MovementClass.WALK, 1f, UUID.randomUUID(), 0, now - 1, now - 1, true, UUID.randomUUID(),
+                        support = TraceSupport(pos.below(), ResourceLocation("minecraft", "stone")))
+                    for (pos in listOf(source, flow, solid)) {
+                        set(pos.below(), Blocks.STONE.defaultBlockState())
+                        set(pos, Blocks.AIR.defaultBlockState())
+                    }
+                    for (barrier in listOf(source.west(), flow.east(), source.north(), source.south(), flow.north(), flow.south())) {
+                        set(barrier, Blocks.STONE.defaultBlockState())
+                    }
+                    helper.assertTrue(storage.addFootTrace(footprint(flow)) && storage.addFootTrace(footprint(solid)), "fixture footprints accepted")
+                    for (pos in listOf(flow, solid)) erosion.onChunkLoaded(pos.x shr 4, pos.z shr 4)
+                    val expected = Blocks.COBBLESTONE.defaultBlockState()
+                    erosion.onFluidPlacement(solid, expected, now)
+                    set(solid, expected)
+                    erosion.tick(level, 0)
+                    helper.assertTrue(storage.queryTraces(solid, solid).isEmpty(), "confirmed fluid-created block must remove the prior dry trace")
+                    helper.assertTrue(storage.queryTraces(flow, flow).size == 1, "unaffected dry flow cell must survive until water reaches it")
+                    set(source, Blocks.WATER.defaultBlockState())
+                    helper.runAfterDelay(24) {
+                        try {
+                            val received = level.getFluidState(flow)
+                            helper.assertTrue(!received.isEmpty && !received.isSource, "fixture must see naturally flowing water")
+                            helper.assertTrue(level.getBlockState(flow.below()).`is`(Blocks.STONE), "ground must be unchanged")
+                            erosion.tick(level, 24)
+                            helper.assertTrue(storage.queryTraces(flow, flow).isEmpty(), "loaded sweep must erase an actually submerged footprint")
+                            pass(helper, "waterErasesTraces")
+                        } finally { cleanup() }
+                    }
+                } catch (failure: Throwable) { cleanup(); throw failure }
+            }
         }
     }
 
@@ -322,7 +360,7 @@ object TraceGametestProbe {
                     helper.assertTrue(remaining.map { it.id } == listOf(survivor.id),
                         "loaded support loss must remove the first record from all live indexes")
                     helper.assertTrue(remaining.single().sequenceIndex == 2, "surviving sequence gap must remain")
-                    helper.succeed()
+                    pass(helper, "loadedSupportLossPhysicallyErasesWithoutRenumbering")
                 } finally {
                     erosion.onChunkUnloaded(firstPos.x shr 4, firstPos.z shr 4)
                     storage.close()
@@ -429,7 +467,7 @@ object TraceGametestProbe {
                         "rain must weaken the exposed trace sharing the sheltered trace's chunk")
                     helper.assertTrue(after.getValue(sheltered.id).strength >= before.getValue(sheltered.id).strength * 0.99f,
                         "rain must preserve the sheltered trace")
-                    helper.succeed()
+                    pass(helper, "rainExposureErodesOnlyUncoveredTrace")
                 } finally {
                     level.setBlockAndUpdate(coverPos, Blocks.AIR.defaultBlockState())
                     level.setWeatherParameters(0, 0, false, false)
@@ -464,7 +502,7 @@ object TraceGametestProbe {
                 val boundsMax = target.offset(1, 0, 1)
                 val visible = service.annotationsWithin(level, boundsMin, boundsMax, player)
                 helper.assertTrue(visible.annotations.any { it.id == annotation?.id }, "annotation should persist when block is replaced")
-                helper.succeed()
+                pass(helper, "annotationPersistsAfterTargetBlockReplaced")
             } finally { storage.close() }
         }
     }
@@ -485,7 +523,7 @@ object TraceGametestProbe {
             try {
                 val visible = service.annotationsWithin(level, position.offset(-4, 0, -4), position.offset(4, 64, 4), viewer)
                 helper.assertTrue(visible.annotations.any { it.id == created?.id }, "global-team annotations should be visible to all players")
-                helper.succeed()
+                pass(helper, "globalTeamVisibleToSecondPlayer")
             } finally { storage.close() }
         }
     }
@@ -526,15 +564,17 @@ object TraceGametestProbe {
                 helper.assertTrue(updated?.revision == 2, "owner update should increment revision")
                 helper.assertTrue(service.submitUpdate(level, author, UUID.randomUUID(), id, 1, "stale", "pin", 0x579DFF, EchoMutation.KEEP, null) {} ==
                     NoteMutationResult.Rejected(NoteRejectReason.REVISION_CONFLICT), "stale revisions must be rejected")
-                helper.assertTrue(!service.acknowledgeViewed(viewer, id, 1), "stale viewed revisions must be rejected")
-                helper.assertTrue(service.acknowledgeViewed(viewer, id, 2), "nearby current revision should be acknowledged")
+                helper.assertTrue(service.acknowledgeViewed(viewer, id, 1) == com.goodcontent.footprintsanddeathechoes.logic.ViewedReceipt.REJECTED,
+                    "stale viewed revisions must be rejected")
+                helper.assertTrue(service.acknowledgeViewed(viewer, id, 2) == com.goodcontent.footprintsanddeathechoes.logic.ViewedReceipt.RECORDED,
+                    "nearby current revision should be acknowledged")
                 helper.assertTrue(service.seenRevision(viewer.uuid, id) == 2, "viewed revision should persist")
                 awaitNote(helper, storage,
                     { done -> service.submitDelete(level, author, UUID.randomUUID(), id, 2, done) },
                 ) { deleted ->
                     try {
                         helper.assertTrue(deleted == null && storage.annotationById(id) == null, "owner delete must publish absent note")
-                        helper.succeed()
+                        pass(helper, "annotationOwnershipAndRevisionAreEnforced")
                     } finally { storage.close() }
                 }
             }
@@ -570,7 +610,7 @@ object TraceGametestProbe {
                         try {
                             helper.assertTrue(deleted == null && storage.annotationById(id) == null && storage.annotationEcho(id) == null,
                                 "deleting a note must durably remove its echo")
-                            helper.succeed()
+                            pass(helper, "annotationEchoPersistsRevisesAndDeletesAtomically")
                         } finally { storage.close() }
                     }
                 }
@@ -600,7 +640,7 @@ object TraceGametestProbe {
                     helper.assertTrue(ids.size == AnnotationEchoRecord.MAX_PER_PLAYER &&
                         ids.all { storage.annotationEcho(it)?.encodedClip?.contentEquals(clip) == true },
                         "capacity rejection must neither change nor evict existing shard echoes")
-                    helper.succeed()
+                    pass(helper, "annotationEchoCapacityRejectsWithoutEviction")
                 } finally { storage.close() }
                 return
             }
@@ -637,7 +677,7 @@ object TraceGametestProbe {
                 helper.assertTrue(storage.annotationById(id)?.revision == 1, "denied edit must not increment note revision")
                 helper.assertTrue(storage.annotationEcho(id)?.encodedClip?.contentEquals(encoded) == true,
                     "denied edit must preserve the original shard clip")
-                helper.succeed()
+                pass(helper, "deniedEchoEditLeavesNoteAndClipUnchanged")
             } finally { storage.close() }
         }
     }
@@ -670,7 +710,7 @@ object TraceGametestProbe {
                     helper.assertTrue(storage.annotationEcho(id)?.annotationRevision == 2 &&
                         storage.annotationEcho(id)?.encodedClip?.contentEquals(replacementClip) == true,
                         "operator replacement must invalidate old echo in same shard publication")
-                    helper.succeed()
+                    pass(helper, "operatorCanReplaceAnnotationEcho")
                 } finally { storage.close() }
             }
         }
@@ -737,7 +777,7 @@ object TraceGametestProbe {
                     helper.assertTrue(committed.player === player && returned.player === player, "events must expose the authoritative player")
                     helper.assertTrue(committed.originDimension == level.dimension() && committed.origin == origin,
                         "event must retain the journey origin")
-                    helper.succeed()
+                    pass(helper, "traceJourneyEventsAreCorrelatedAndPublishedOnce")
                 } finally {
                     if (!scheduled) {
                         MinecraftForge.EVENT_BUS.unregister(recorder)

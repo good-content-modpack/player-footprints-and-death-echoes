@@ -30,7 +30,7 @@ object TraceEpisodes {
 
     fun traceCommitted(player: ServerPlayer) {
         val state = state(player) ?: ReturnState(
-            player.serverLevel().dimension().location(), player.blockPosition(), token(player)
+            player.serverLevel().dimension().location(), player.blockPosition(), token(player.uuid)
         ).also { returns[player.uuid] = it; save(player, it) }
         if (state.committedPublished) return
         post(player, TraceEpisodeEvent.Kind.COMMITTED, state)
@@ -117,7 +117,7 @@ object TraceEpisodes {
         player.persistentData.put(Player.PERSISTED_NBT_TAG, persisted)
     }
 
-    private fun token(player: ServerPlayer) = "${player.uuid}:trace:${UUID.randomUUID()}"
+    internal fun token(player: UUID) = "$player:trace:${UUID.randomUUID()}"
     private fun validEpisodeId(value: String) = value.isNotBlank() && value.length <= 128 &&
         value.all { it.code in 0x21..0x7e }
 }

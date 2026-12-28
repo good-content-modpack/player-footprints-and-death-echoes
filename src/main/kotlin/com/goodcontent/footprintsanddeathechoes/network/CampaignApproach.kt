@@ -6,6 +6,7 @@ import net.minecraft.network.FriendlyByteBuf
 
 /** Independent of FootTrace: no fabricated player, foot traffic, or discovery events. */
 data class CampaignMark(val feet: BlockPos, val forward: Direction, val kind: Kind) {
+    init { require(forward.axis.isHorizontal) { "campaign mark direction must be horizontal" } }
     enum class Kind { STEP, ORIGIN, SPAWN }
 }
 

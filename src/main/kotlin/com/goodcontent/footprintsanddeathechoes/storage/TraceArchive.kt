@@ -54,11 +54,15 @@ internal object TraceArchive {
     }
 
     /** Returns false when a delayed older/equal snapshot is superseded by published state. */
+    fun publish(shard: Path, payload: ByteArray, revision: Long): Boolean = publish(shard, payload, revision, ::forceDirectory)
+
     @Synchronized
-    fun publish(shard: Path, payload: ByteArray, revision: Long): Boolean {
+    internal fun publish(shard: Path, payload: ByteArray, revision: Long, preflight: (Path) -> Unit): Boolean {
         require(revision >= 0) { "negative archive revision" }
         require(payload.size <= MAX_PAYLOAD_BYTES) { "snapshot exceeds $MAX_PAYLOAD_BYTES bytes" }
         Files.createDirectories(shard.parent)
+        // An unsupported provider must fail before creating/replacing any payload or authority.
+        preflight(shard.parent)
         val manifestFile = manifestPath(shard)
         val current = if (hasManifest(shard)) resolveLatest(shard) else null
         if (current != null && revision < current.manifest.revision) return false
@@ -131,6 +135,7 @@ internal object TraceArchive {
                 throw primaryFailure ?: IOException("No trace archive manifest for $shard")
             }
             val recovered = readPublished(shard, backup)
+            forceDirectory(shard.parent)
             writeGapMarker(shard, recovered.manifest.revision, attemptedRevision)
             val restore = tempPath(primary)
             stageExact(restore, recovered.bytes)
@@ -313,7 +318,7 @@ internal object TraceArchive {
         Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
     }
 
-    private fun forceDirectory(path: Path) {
+    internal fun forceDirectory(path: Path) {
         FileChannel.open(path, StandardOpenOption.READ).use { it.force(true) }
     }
 

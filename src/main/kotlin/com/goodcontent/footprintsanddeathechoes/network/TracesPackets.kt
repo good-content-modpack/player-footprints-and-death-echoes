@@ -19,7 +19,9 @@ private const val MAX_GUIDANCE_ROUTES = 256
 private const val MAX_GUIDANCE_POINTS = 4096
 private const val MAX_BLOOD_POOLS = 256
 private const val MAX_DEATH_ECHOES = 32
-private const val MAX_TRACE_TILE_PAGE_RECORDS = 1024
+private const val MAX_INLINE_DEATH_ECHO_BYTES = 128 * 1024
+internal const val MAX_TRACE_TILE_PAGE_RECORDS = 512
+internal const val MAX_SEEN_ANNOTATIONS = 256
 private const val MAX_TRACE_TILE_EVICTIONS = 512
 
 data class TraceQueryRequestPacket(val radius: Int) {
@@ -36,15 +38,20 @@ data class TraceQueryRequestPacket(val radius: Int) {
 
 data class SeenAnnotation(val id: String, val revision: Int)
 
+internal fun annotationAckBatches(generation: Long, dimension: String, annotations: List<VisibleAnnotationDto>): Sequence<TraceAnnotationsSeenPacket> {
+    if (generation <= 0 || dimension.isBlank()) return emptySequence()
+    return annotations.asSequence().map { SeenAnnotation(it.id, it.revision) }.chunked(MAX_SEEN_ANNOTATIONS)
+        .map { TraceAnnotationsSeenPacket(generation, dimension, it) }
+}
+
 data class TraceAnnotationsSeenPacket(val generation: Long, val dimension: String, val annotations: List<SeenAnnotation>) {
     fun encode(buf: FriendlyByteBuf) {
         require(generation > 0 && dimension.isNotBlank() && dimension.length <= 256)
-        require(annotations.size <= 256)
+        require(annotations.size <= MAX_SEEN_ANNOTATIONS && annotations.all { it.id.length <= 36 && it.revision >= 0 })
         buf.writeVarLong(generation)
         buf.writeUtf(dimension, 256)
         buf.writeVarInt(annotations.size)
         annotations.forEach {
-            require(it.revision >= 0)
             buf.writeUtf(it.id, 36)
             buf.writeVarInt(it.revision)
         }
@@ -56,7 +63,7 @@ data class TraceAnnotationsSeenPacket(val generation: Long, val dimension: Strin
             val dimension = buf.readUtf(256)
             require(generation > 0 && dimension.isNotBlank()) { "annotation acknowledgement scope is invalid" }
             val count = buf.readVarInt()
-            require(count in 0..256 && count <= buf.readableBytes() / 2) { "annotation acknowledgement count is invalid" }
+            require(count in 0..MAX_SEEN_ANNOTATIONS && count <= buf.readableBytes() / 2) { "annotation acknowledgement count is invalid" }
             val entries = List(count) {
                 val id = buf.readUtf(36)
                 val revision = buf.readVarInt()
@@ -90,10 +97,10 @@ data class TraceQueryResponsePacket(
         require(guidanceTotal >= guidanceRoutes.size) { "guidance total is invalid" }
         buf.writeInt(traces.size)
         traces.forEach {
+            validateTraceAppearance(it)
             buf.writeUtf(it.id, 36)
             buf.writeUtf(it.sequenceId, 36)
             buf.writeByte(it.movementClass.ordinal)
-            require(validPoint(it.x, it.y, it.z) && it.facingYaw.isFinite()) { "trace response geometry is invalid" }
             buf.writeDouble(it.x)
             buf.writeDouble(it.y)
             buf.writeDouble(it.z)
@@ -137,6 +144,7 @@ data class TraceQueryResponsePacket(
         }
 
         require(bloodPools.size <= MAX_BLOOD_POOLS && deathEchoes.size <= MAX_DEATH_ECHOES) { "death trace response exceeds protocol limits" }
+        require(deathEchoes.sumOf { it.encodedClip.size.toLong() } <= MAX_INLINE_DEATH_ECHO_BYTES) { "aggregate death echo response is too large" }
         buf.writeVarInt(bloodPools.size)
         bloodPools.forEach {
             require(validPoint(it.x, it.y, it.z) && it.createdAt >= 0) { "blood pool response is invalid" }
@@ -146,7 +154,7 @@ data class TraceQueryResponsePacket(
         buf.writeVarInt(deathEchoes.size)
         deathEchoes.forEach {
             require(validPoint(it.x, it.y, it.z) && it.createdAt >= 0) { "death echo response is invalid" }
-            require(it.encodedClip.size in 1..DeathEchoRecord.MAX_ENCODED_ECHO_BYTES) { "death echo response payload is invalid" }
+            require(it.encodedClip.size <= DeathEchoRecord.MAX_ENCODED_ECHO_BYTES) { "death echo response payload is invalid" }
             buf.writeUtf(it.id, 36); buf.writeUtf(it.ownerName, 16)
             buf.writeDouble(it.x); buf.writeDouble(it.y); buf.writeDouble(it.z); buf.writeVarLong(it.createdAt)
             buf.writeByteArray(it.encodedClip)
@@ -259,12 +267,13 @@ data class TraceQueryResponsePacket(
             }
             val echoCount = buf.readVarInt()
             require(echoCount in 0..MAX_DEATH_ECHOES) { "death echo response count is invalid" }
+            var deathBytesRemaining = MAX_INLINE_DEATH_ECHO_BYTES
             val echoes = List(echoCount) {
                 val id = buf.readUtf(36); val owner = buf.readUtf(16)
                 val x = buf.readDouble(); val y = buf.readDouble(); val z = buf.readDouble(); val created = buf.readVarLong()
                 require(validPoint(x, y, z) && created >= 0) { "death echo response is invalid" }
-                val clip = buf.readByteArray(DeathEchoRecord.MAX_ENCODED_ECHO_BYTES)
-                require(clip.isNotEmpty()) { "death echo response payload is empty" }
+                val clip = buf.readByteArray(minOf(DeathEchoRecord.MAX_ENCODED_ECHO_BYTES, deathBytesRemaining))
+                deathBytesRemaining -= clip.size
                 VisibleDeathEchoDto(id, owner, x, y, z, created, clip)
             }
             val generation = buf.readVarLong().also { require(it >= 0L) { "trace subscription generation is invalid" } }
@@ -275,6 +284,20 @@ data class TraceQueryResponsePacket(
                 generation, dimension, loginGameTime,
                 if (buf.readBoolean()) CampaignApproach.decode(buf) else null,
             )
+        }
+    }
+}
+
+data class DeathEchoClipPacket(val generation: Long, val dimension: String, val id: String, val createdAt: Long, val bytes: ByteArray) {
+    fun encode(buf: FriendlyByteBuf) {
+        require(generation > 0 && createdAt >= 0 && bytes.size in 1..DeathEchoRecord.MAX_ENCODED_ECHO_BYTES)
+        buf.writeVarLong(generation); buf.writeUtf(dimension, 256); buf.writeUtf(id, 36); buf.writeVarLong(createdAt)
+        buf.writeByteArray(bytes)
+    }
+    companion object {
+        fun decode(buf: FriendlyByteBuf) = DeathEchoClipPacket(buf.readVarLong(), buf.readUtf(256), buf.readUtf(36),
+            buf.readVarLong(), buf.readByteArray(DeathEchoRecord.MAX_ENCODED_ECHO_BYTES)).also {
+            require(it.generation > 0 && it.createdAt >= 0 && it.bytes.isNotEmpty())
         }
     }
 }
@@ -372,6 +395,20 @@ data class TraceTileEvictPacket(
     }
 }
 
+/** Opens the tile scope without claiming that annotation metadata has finished loading. */
+data class TraceSubscriptionStartPacket(val generation: Long, val dimension: String, val loginGameTime: Long) {
+    fun encode(buf: FriendlyByteBuf) {
+        require(generation > 0 && dimension.isNotBlank() && loginGameTime >= 0)
+        buf.writeVarLong(generation)
+        buf.writeUtf(dimension, 256)
+        buf.writeVarLong(loginGameTime)
+    }
+    companion object {
+        fun decode(buf: FriendlyByteBuf) = TraceSubscriptionStartPacket(buf.readVarLong(), buf.readUtf(256), buf.readVarLong())
+            .also { require(it.generation > 0 && it.dimension.isNotBlank() && it.loginGameTime >= 0) }
+    }
+}
+
 data class TraceTileUnavailablePacket(
     val generation: Long, val dimension: String, val chunkX: Int, val chunkZ: Int,
 ) {
@@ -416,9 +453,13 @@ private fun readTraceMetadata(buf: FriendlyByteBuf): TraceMetadata {
     return TraceMetadata(kind, createdAt, support)
 }
 
-private fun writeVisibleTrace(buf: FriendlyByteBuf, trace: VisibleTraceDto) {
+private fun validateTraceAppearance(trace: VisibleTraceDto) {
     require(validPoint(trace.x, trace.y, trace.z) && trace.facingYaw.isFinite()) { "trace geometry is invalid" }
     require(trace.strength.isFinite() && trace.strength >= 0f && trace.sequenceIndex >= 0) { "trace appearance is invalid" }
+}
+
+private fun writeVisibleTrace(buf: FriendlyByteBuf, trace: VisibleTraceDto) {
+    validateTraceAppearance(trace)
     buf.writeByte(trace.movementClass.ordinal)
     buf.writeDouble(trace.x); buf.writeDouble(trace.y); buf.writeDouble(trace.z)
     buf.writeFloat(trace.facingYaw); buf.writeFloat(trace.strength); buf.writeVarInt(trace.sequenceIndex)
@@ -604,7 +645,9 @@ data class AnnotationEchoResponsePacket(
     companion object {
         fun decode(buf: FriendlyByteBuf): AnnotationEchoResponsePacket {
             val id = buf.readUtf(36); val revision = buf.readVarInt().also { require(it >= 1) }
-            val clip = if (buf.readBoolean()) buf.readByteArray(AnnotationEchoRecord.MAX_ENCODED_BYTES) else null
+            val clip = if (buf.readBoolean()) buf.readByteArray(AnnotationEchoRecord.MAX_ENCODED_BYTES).also {
+                require(it.isNotEmpty()) { "present annotation echo payload is empty" }
+            } else null
             return AnnotationEchoResponsePacket(id, revision, clip, buf.readVarLong().also { require(it >= 0L) }, buf.readUtf(256), buf.readBoolean())
         }
     }
@@ -618,6 +661,7 @@ private fun readEchoMutation(buf: FriendlyByteBuf): EchoMutation {
 
 private fun validateEchoMutation(mutation: EchoMutation, clip: ByteArray?, creating: Boolean) {
     require((mutation == EchoMutation.REPLACE) == (clip != null)) { "replacement gesture payload is missing or unexpected" }
+    require(clip == null || clip.size in 1..AnnotationEchoRecord.MAX_ENCODED_BYTES) { "replacement gesture size is invalid" }
     require(!creating || mutation != EchoMutation.REMOVE) { "a new annotation cannot remove a gesture" }
 }
 

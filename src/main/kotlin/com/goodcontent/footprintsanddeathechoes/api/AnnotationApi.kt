@@ -9,7 +9,17 @@ import net.minecraft.world.entity.player.Player
 import net.minecraft.world.level.Level
 import java.util.UUID
 
-/** A note command only reports durable success through its later server-thread completion. */
+/**
+ * Submit note mutations on the owning server thread, with a unique request ID for the edit.
+ * A synchronous [NoteMutationResult.Rejected] was not admitted and will not invoke completion.
+ * [NoteMutationResult.Pending] means staged, not saved. Inspect the ordered server-thread
+ * completion stream for this request: the callback is not one-shot. A nonterminal
+ * [NoteMutationResult.Indeterminate] preserves the request as pending, and may later resolve.
+ * A terminal `Indeterminate` says that the outcome is unknown even though there will be no more
+ * callbacks. Do not submit a new request to replay either indeterminate result; inspect current
+ * archive state before deciding what to do. Only [NoteMutationResult.Committed] announces
+ * durable publication, and [NoteMutationResult.Rejected] is a terminal refusal.
+ */
 interface AnnotationApi {
     fun annotationsWithin(level: Level, boundsMin: BlockPos, boundsMax: BlockPos, viewer: Player?): AnnotationViewResult
 

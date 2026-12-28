@@ -13,9 +13,9 @@ object TraceOwnerSkins {
 
     fun texture(owner: TraceOwner): ResourceLocation {
         val mc = Minecraft.getInstance()
-        return skins.getOrRequest(owner.id, DefaultPlayerSkin.getDefaultSkin(owner.id)) { accept ->
-            val profile = mc.connection?.getPlayerInfo(owner.id)?.profile ?: GameProfile(owner.id, owner.name)
-            mc.skinManager.registerSkins(profile, { type, location, _ ->
+        val live = mc.connection?.getPlayerInfo(owner.id)?.skinLocation
+        return skins.getOrRequest(owner.id, DefaultPlayerSkin.getDefaultSkin(owner.id), live = live) { accept ->
+            mc.skinManager.registerSkins(GameProfile(owner.id, owner.name), { type, location, _ ->
                 if (type == MinecraftProfileTexture.Type.SKIN) mc.execute { accept(location) }
             }, true)
         }

@@ -2,6 +2,9 @@ package com.goodcontent.footprintsanddeathechoes.client
 
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
 import net.minecraft.world.level.Level
+import net.minecraft.core.BlockPos
+import net.minecraft.core.Direction
+import net.minecraft.world.level.block.Block
 import net.minecraft.world.phys.AABB
 import kotlin.math.floor
 
@@ -27,7 +30,12 @@ object FootprintRenderCache {
     private var recencyWindow: Long = Long.MIN_VALUE
     private var data = FootprintRenderData()
     private val cells = mutableMapOf<FootprintCellKey, CachedFootprintCell>()
-    private val invalidatedCells = mutableSetOf<FootprintCellKey>()
+    private val invalidatedCells = DirtyRenderCells<FootprintCellKey>(4096)
+    private class TerrainWatch(val positions: List<BlockPos>, val signatures: LongArray, var cursor: Int = 0)
+    private val watchedCells = linkedMapOf<FootprintCellKey, TerrainWatch>()
+    private var terrainCheckedAt = Long.MIN_VALUE
+    private var observedLevel: Level? = null
+    private val observationCells = LinkedHashMap<FootprintCellKey, ObservedTerrainGeometry<VisibleTraceDto, List<CachedFootprint>>>(32, 0.75f, true)
     var terrainRevision: Long = 0L
         private set
 
@@ -39,10 +47,11 @@ object FootprintRenderCache {
                    local: (FootprintCellKey) -> List<VisibleTraceDto>): FootprintRenderData {
         val session = TracesClientState.sessionLoginGameTime
         val window = com.goodcontent.footprintsanddeathechoes.config.TracesConfig.client.recencyWindowMinutes.get().toLong()
-        if (levelIdentity !== level || loginTime != session || recencyWindow != window ||
+        if (levelIdentity === level) refreshTerrain(level)
+        if (levelIdentity !== level || loginTime != session || recencyWindow != window || invalidatedCells.requiresFull ||
             revision != contentRevision && invalidatedCells.isEmpty()) {
             rebuildAll(level, all())
-        } else if (invalidatedCells.isNotEmpty()) rebuildInvalidated(level, local)
+        } else if (!invalidatedCells.isEmpty()) rebuildInvalidated(level, local)
         contentRevision = revision
         loginTime = session
         recencyWindow = window
@@ -50,11 +59,12 @@ object FootprintRenderCache {
     }
 
     fun invalidateCell(chunkX: Int, chunkZ: Int) {
-        invalidatedCells += FootprintCellKey(Math.floorDiv(chunkX, 4), Math.floorDiv(chunkZ, 4))
+        invalidatedCells.mark(FootprintCellKey(Math.floorDiv(chunkX, 4), Math.floorDiv(chunkZ, 4)))
     }
 
     fun invalidateTerrainCell(chunkX: Int, chunkZ: Int) {
         invalidateCell(chunkX, chunkZ)
+        observationCells.remove(FootprintCellKey(Math.floorDiv(chunkX, 4), Math.floorDiv(chunkZ, 4)))
         terrainRevision++
     }
 
@@ -64,6 +74,10 @@ object FootprintRenderCache {
         loginTime = Long.MIN_VALUE
         recencyWindow = Long.MIN_VALUE
         cells.clear()
+        watchedCells.clear()
+        terrainCheckedAt = Long.MIN_VALUE
+        observedLevel = null
+        observationCells.clear()
         invalidatedCells.clear()
         terrainRevision++
         levelIdentity = null
@@ -74,6 +88,9 @@ object FootprintRenderCache {
         levelIdentity = level
         invalidatedCells.clear()
         cells.clear()
+        watchedCells.clear()
+        terrainCheckedAt = level.gameTime
+        traces.groupBy { cellKey(it.x, it.z) }.forEach { (key, rows) -> trackTerrain(key, level, rows) }
         val resolved = resolve(level, traces)
         resolved.groupBy { footprint -> cellKey(footprint.mark.trace.x, footprint.mark.trace.z) }
             .forEach { (key, footprints) -> cells[key] = CachedFootprintCell(key, combinedBounds(footprints), footprints) }
@@ -82,18 +99,72 @@ object FootprintRenderCache {
 
     private fun rebuildInvalidated(level: Level, local: (FootprintCellKey) -> List<VisibleTraceDto>) {
         val started = System.nanoTime()
-        val dirty = invalidatedCells.toSet()
-        invalidatedCells.clear()
+        val dirty = invalidatedCells.drain()
         dirty.forEach { key ->
-            val resolved = resolve(level, local(key))
+            val rows = local(key)
+            trackTerrain(key, level, rows)
+            val resolved = resolve(level, rows)
             if (resolved.isEmpty()) cells.remove(key)
             else cells[key] = CachedFootprintCell(key, combinedBounds(resolved), resolved)
         }
         publish(started)
     }
 
-    internal fun localFootprints(level: Level, traces: List<VisibleTraceDto>): List<CachedFootprint> =
-        resolve(level, traces.filter { it.strength > 0f })
+    internal fun localFootprints(level: Level, traces: List<VisibleTraceDto>): List<CachedFootprint> {
+        if (observedLevel !== level) { observationCells.clear(); observedLevel = level }
+        if (traces.isEmpty()) return emptyList()
+        return traces.asSequence().filter { it.strength > 0f }.groupBy { cellKey(it.x, it.z) }.flatMap { (key, rows) ->
+            val state = observationCells.getOrPut(key) {
+                if (observationCells.size >= 32) observationCells.remove(observationCells.keys.first())
+                ObservedTerrainGeometry()
+            }
+            state.get(rows, level.gameTime, { terrainFingerprint(level, rows) }, { resolve(level, rows) })
+        }
+    }
+
+    private fun trackTerrain(key: FootprintCellKey, level: Level, traces: List<VisibleTraceDto>) {
+        val supports = traces.mapNotNullTo(linkedSetOf()) { it.support?.position }.toList()
+        if (supports.isEmpty()) watchedCells.remove(key)
+        else watchedCells[key] = TerrainWatch(supports, LongArray(supports.size) { supportSignature(level, supports[it]) })
+    }
+
+    private fun refreshTerrain(level: Level) {
+        if (terrainCheckedAt == level.gameTime) return
+        terrainCheckedAt = level.gameTime
+        repeat(minOf(2, watchedCells.size)) {
+            val key = watchedCells.keys.first()
+            val watch = checkNotNull(watchedCells.remove(key))
+            var changed = false
+            repeat(minOf(64, watch.positions.size)) {
+                val index = watch.cursor
+                watch.cursor = (index + 1) % watch.positions.size
+                val next = supportSignature(level, watch.positions[index])
+                if (next != watch.signatures[index]) changed = true
+            }
+            watchedCells[key] = watch
+            if (changed) {
+                invalidatedCells.mark(key)
+                observationCells.remove(key)
+                terrainRevision++
+            }
+        }
+    }
+
+    private fun terrainFingerprint(level: Level, traces: List<VisibleTraceDto>): Long =
+        traces.mapNotNullTo(linkedSetOf()) { it.support?.position }.fold(0L) { digest, support ->
+            (digest xor supportSignature(level, support)) * 1_099_511_628_211L
+        }
+
+    private fun supportSignature(level: Level, support: BlockPos): Long {
+        var hash = 0L
+        fun include(pos: BlockPos) {
+            val id = if (level.hasChunkAt(pos)) Block.getId(level.getBlockState(pos)) else -1
+            hash = (hash xor pos.asLong()) * 1_099_511_628_211L + id
+        }
+        include(support)
+        for (direction in Direction.entries) include(support.relative(direction))
+        return hash
+    }
 
     private fun resolve(level: Level, traces: List<VisibleTraceDto>): List<CachedFootprint> =
         TraceVisualModel.marks(

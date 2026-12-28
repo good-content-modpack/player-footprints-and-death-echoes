@@ -8,8 +8,8 @@ import signal
 import subprocess
 import time
 
-from observation_authority import (MARKER, attributes, marker_bytes, owned_root, regular_file, require_fresh_world,
-                                   validate_launch, validate_server_properties)
+from observation_authority import (MARKER, marker_bytes, owned_root, regular_file, require_fresh_world,
+                                   reserve_stage, validate_launch, validate_server_properties)
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -49,8 +49,8 @@ def main():
         validate_launch(specs["runServer"], server_dir, True, root, port)
         validate_launch(specs["runClient"], root / "client", False, root, port)
         require_fresh_world(server_dir / world_name)
-        if any(attributes(root / name) is not None for name in ("server-native.log", "client-native.log", "native-observation.json")):
-            raise ValueError("refusing to overwrite native evidence")
+        reserve_stage(root / "observation.reserved",
+                      [server_dir / MARKER, *(root / name for name in ("server-native.log", "client-native.log", "native-observation.json"))])
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     (root / "client").mkdir(exist_ok=True)

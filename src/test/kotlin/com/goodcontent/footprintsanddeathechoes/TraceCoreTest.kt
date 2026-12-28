@@ -13,6 +13,11 @@ import com.goodcontent.footprintsanddeathechoes.util.Geometry
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
 import com.goodcontent.footprintsanddeathechoes.dto.GuidancePointDto
+import com.goodcontent.footprintsanddeathechoes.logic.CaptureEligibility
+import com.goodcontent.footprintsanddeathechoes.logic.CaptureStep
+import com.goodcontent.footprintsanddeathechoes.logic.ObservedTeleport
+import com.goodcontent.footprintsanddeathechoes.logic.captureStep
+import com.goodcontent.footprintsanddeathechoes.logic.sampledTraceTop
 import com.goodcontent.footprintsanddeathechoes.logic.GuidanceEngine
 import com.goodcontent.footprintsanddeathechoes.logic.GuidanceProgressTracker
 import com.goodcontent.footprintsanddeathechoes.client.TracesClientRenderer
@@ -32,6 +37,7 @@ import net.minecraft.network.FriendlyByteBuf
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -47,6 +53,8 @@ import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.world.phys.Vec3
+import net.minecraft.world.phys.shapes.Shapes
+import net.minecraft.world.phys.shapes.VoxelShape
 
 class TraceCoreTest {
     private val guidanceViewer: UUID = UUID.nameUUIDFromBytes("guidance-viewer".toByteArray())
@@ -191,6 +199,22 @@ class TraceCoreTest {
     }
 
     @Test
+    fun geometryFloorsBothNormalAndExtremeNegativeShardBoundaries() {
+        val expected = mapOf(
+            -257 to -2, -256 to -1, -255 to -1, -1 to -1, 0 to 0, 255 to 0, 256 to 1,
+            Int.MIN_VALUE to -8_388_608, (Int.MIN_VALUE + 1) to -8_388_608,
+            (Int.MIN_VALUE + 255) to -8_388_608, (Int.MIN_VALUE + 256) to -8_388_607,
+            Int.MAX_VALUE to 8_388_607,
+        )
+        for ((coord, shard) in expected) {
+            assertEquals(shard, Geometry.floorDiv(coord, 256))
+            assertEquals(shard to shard, Geometry.worldToShard(BlockPos(coord, 64, coord)))
+            val (min, max) = Geometry.shardToBounds(shard, shard)
+            assertTrue(coord in min.x..max.x && coord in min.z..max.z)
+        }
+    }
+
+    @Test
     fun stationaryBlockPositionsHaveZeroCaptureDistance() {
         val position = BlockPos(4, 70, -3)
         assertEquals(0.0, kotlin.math.sqrt(position.distSqr(position).toDouble()), 0.0001)
@@ -212,9 +236,51 @@ class TraceCoreTest {
     }
 
     @Test
+    fun firstGroundContactNeverInterpolatesAnIneligibleSegment() {
+        assertEquals(CaptureStep.LANDING, captureStep(CaptureEligibility.AIRBORNE, 0.0))
+        assertEquals(CaptureStep.LANDING, captureStep(CaptureEligibility.AIRBORNE, 1.5))
+        assertEquals(CaptureStep.NONE, captureStep(CaptureEligibility.SUPPRESSED, 0.0))
+        assertEquals(CaptureStep.CURRENT_ONLY, captureStep(CaptureEligibility.SUPPRESSED, 1.5))
+        assertEquals(CaptureStep.SEGMENT, captureStep(CaptureEligibility.GROUNDED, 1.5))
+        assertEquals(CaptureStep.NONE, captureStep(CaptureEligibility.GROUNDED, Double.NaN))
+    }
+
+    @Test
+    fun shortTeleportRequiresTheObservedDestinationNotJustFastMotion() {
+        val origin = Vec3(0.0, 64.0, 0.0)
+        val goal = origin.add(3.5, 0.0, 0.0)
+        val intent = ObservedTeleport(origin, goal, 20L)
+        assertTrue(intent.confirmed(goal, 20L))
+        assertTrue(intent.confirmed(goal.add(0.2, 0.0, 0.0), 21L))
+        assertFalse(intent.confirmed(origin, 20L))
+        assertFalse(intent.confirmed(origin.add(1.5, 0.0, 0.0), 20L))
+        assertFalse(intent.confirmed(goal, 23L))
+    }
+
+    @Test
+    fun surfaceLookupDistinguishesSlabStairAndOverheadScaffolding() {
+        val slab = Shapes.box(0.0, 0.0, 0.0, 1.0, 0.5, 1.0)
+        val upperStep = Shapes.box(0.5, 0.5, 0.0, 1.0, 1.0, 1.0)
+        val stairs = Shapes.or(slab, upperStep)
+        val overhead = Shapes.box(0.0, 0.875, 0.0, 1.0, 1.0, 1.0)
+        fun top(shape: VoxelShape, x: Double, feet: Double) = sampledTraceTop(shape, x, 0.5, feet)
+        assertEquals(0.5, top(slab, 0.5, 0.5))
+        assertEquals(0.5, top(stairs, 0.25, 0.5))
+        assertEquals(1.0, top(stairs, 0.75, 1.0))
+        assertNull(top(overhead, 0.5, 0.0))
+        assertEquals(1.0, top(overhead, 0.5, 1.0))
+    }
+
+    @Test
     fun revealedFootprintsRefreshContinuouslyWhileWalking() {
         assertEquals(5, com.goodcontent.footprintsanddeathechoes.client.TracesClientHandlers.queryIntervalTicks(true))
         assertEquals(100, com.goodcontent.footprintsanddeathechoes.client.TracesClientHandlers.queryIntervalTicks(false))
+        for (interval in listOf(5, 100)) {
+            val cadence = com.goodcontent.footprintsanddeathechoes.client.TraceQueryCadence()
+            assertEquals(listOf(0, interval, 2 * interval), (0..2 * interval).filter { cadence.tick(interval) })
+            cadence.reset()
+            assertTrue(cadence.tick(interval))
+        }
     }
 
     @Test
@@ -223,6 +289,15 @@ class TraceCoreTest {
         assertFalse(com.goodcontent.footprintsanddeathechoes.client.TracesClientHandlers.inputContextAvailable(true, false, true))
         assertFalse(com.goodcontent.footprintsanddeathechoes.client.TracesClientHandlers.inputContextAvailable(true, true, false))
         assertFalse(com.goodcontent.footprintsanddeathechoes.client.TracesClientHandlers.inputContextAvailable(false, false, false))
+        var toggles = 2; var edits = 1
+        fun read(allowed: Boolean) = com.goodcontent.footprintsanddeathechoes.client.consumeTraceInput(allowed,
+            { if (toggles > 0) { toggles--; true } else false }, { if (edits > 0) { edits--; true } else false })
+        assertFalse(read(false).toggle)
+        val afterDismount = read(true)
+        assertFalse(afterDismount.toggle)
+        assertFalse(afterDismount.edit)
+        edits++
+        assertTrue(read(true).edit)
     }
 
     @Test
@@ -234,6 +309,11 @@ class TraceCoreTest {
         guard.onKeyReleased(78)
         assertFalse(guard.suppressCharacterInput())
         assertFalse(OpeningKeyInputGuard(null).suppressCharacterInput())
+        val intercepted = OpeningKeyInputGuard(78)
+        intercepted.refresh { key -> key == 78 }
+        assertTrue(intercepted.suppressCharacterInput())
+        intercepted.refresh { false }
+        assertFalse(intercepted.suppressCharacterInput())
     }
 
     @Test
@@ -739,14 +819,30 @@ class TraceCoreTest {
     }
 
     @Test
+    fun lruRejectsNonpositiveCapacity() {
+        for (size in listOf(0, -1, Int.MIN_VALUE)) {
+            assertThrows(IllegalArgumentException::class.java) { TraceShardLruCache(size) }
+        }
+    }
+
+    @Test
     fun lruReturnsDirtyEvictionForPersistence() {
         val cache = TraceShardLruCache(1)
         val first = TraceShardState().also { it.markDirty() }
-        cache.put(TraceShardId("overworld", 0, 0), first)
-        val evicted = cache.put(TraceShardId("overworld", 1, 0), TraceShardState())
+        val previous = TraceShardId("overworld", 0, 0)
+        val next = TraceShardId("overworld", 1, 0)
+        val second = TraceShardState()
+        assertEquals(null, cache.evictionCandidateFor(previous))
+        assertEquals(null, cache.put(previous, first))
+        assertEquals(null, cache.evictionCandidateFor(previous))
+        assertEquals(previous to first, cache.evictionCandidateFor(next))
+        assertEquals(first, cache.get(previous))
+        val evicted = cache.put(next, second)
         assertNotNull(evicted)
-        assertEquals(first, evicted!!.second)
-        assertTrue(evicted.second.dirty)
+        assertEquals(previous to first, evicted)
+        assertTrue(evicted!!.second.dirty)
+        assertEquals(null, cache.get(previous))
+        assertEquals(second, cache.get(next))
     }
 
     @Test
@@ -770,6 +866,17 @@ class TraceCoreTest {
         )
         val target = listOf(routeNote("target", BlockPos(1, 64, 0)))
         assertTrue(GuidanceEngine.buildRoutes(traces, target, guidanceViewer, BlockPos(0, 64, 0), { 0 }).routes.isEmpty())
+    }
+
+    @Test
+    fun zeroOrNegativeVisualBudgetDoesNotInspectTraces() {
+        val unsampled = object : AbstractList<VisibleTraceDto>() {
+            override val size = 2
+            override fun get(index: Int): VisibleTraceDto = error("empty budget must not visit trace $index")
+        }
+        for (limit in listOf(0, -1, Int.MIN_VALUE)) {
+            assertTrue(TraceVisualModel.marks(unsampled, 8f, 0.07f, limit).isEmpty())
+        }
     }
 
     @Test

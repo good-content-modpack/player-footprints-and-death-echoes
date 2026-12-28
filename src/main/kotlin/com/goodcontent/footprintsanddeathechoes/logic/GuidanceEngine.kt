@@ -12,6 +12,7 @@ import kotlin.math.sqrt
 
 object GuidanceEngine {
     const val ATTACH_DISTANCE = 5
+    internal const val ATTACHMENT_EPSILON = 1.0e-9
     const val MAX_ROUTES = 256
     const val MAX_TOTAL_POINTS = 4096
 
@@ -127,7 +128,8 @@ object GuidanceEngine {
         }
         val nearest = distances.minOfOrNull { it.second } ?: return emptyList()
         if (nearest > ATTACH_DISTANCE * ATTACH_DISTANCE) return emptyList()
-        return distances.filter { kotlin.math.abs(it.second - nearest) < 1.0e-9 }.map { it.first }
+        return distances.filter { it.second <= ATTACH_DISTANCE * ATTACH_DISTANCE &&
+            kotlin.math.abs(it.second - nearest) < ATTACHMENT_EPSILON }.map { it.first }
     }
 
     private fun distance(a: GuidancePointDto, b: GuidancePointDto): Double =

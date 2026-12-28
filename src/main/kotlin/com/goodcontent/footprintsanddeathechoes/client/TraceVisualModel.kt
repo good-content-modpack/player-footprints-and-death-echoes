@@ -32,10 +32,8 @@ object TraceVisualModel {
         sessionLoginGameTime: Long = 0L,
         recencyWindowTicks: Long = 72_000L,
     ): List<TraceVisualMark> {
-        if (traces.isEmpty()) return emptyList()
-        val sampled = stableOrder(traces).asSequence()
-            .take(limit.coerceAtLeast(1))
-            .toList()
+        if (limit <= 0 || traces.isEmpty()) return emptyList()
+        val sampled = stableOrder(traces).take(limit)
         return sampled.map { trace ->
             val baseAngle = Math.toRadians(trace.facingYaw.toDouble()).toFloat() + (Math.PI / 2.0).toFloat()
             val angle = if (trace.kind == TraceKind.ARRIVAL) baseAngle + (Math.PI / 4.0).toFloat() else baseAngle

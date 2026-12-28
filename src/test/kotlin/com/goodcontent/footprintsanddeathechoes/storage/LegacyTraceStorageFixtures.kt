@@ -685,7 +685,7 @@ internal class LegacyTraceStorageManager(
             "neighborhood weakening spans $shardCount shards; per-tick replay budget is ${config.saveQueueMax.get()}"
         }
         val center = TraceShardId(worldDimensionPath(), sx, sz)
-        if (!applyNeighborhoodWeakness(center, shardRadius, pos, factor)) {
+        if (!applyNeighborhoodWeakness(center, shardRadius, pos, radius, factor)) {
             if (persistAcceptedQueueMutation { evictedPending.deferNeighborhoodWeakening(center, pos, radius, factor) }) {
                 evictedPending.recordDeferred(center, StorageOutageFrontier.Kind.EROSION)
             } else evictedPending.recordRejected(center, StorageOutageFrontier.Kind.EROSION)
@@ -699,14 +699,14 @@ internal class LegacyTraceStorageManager(
             }
         }
 
-    private fun applyNeighborhoodWeakness(center: TraceShardId, shardRadius: Int, pos: BlockPos, factor: Double): Boolean {
+    private fun applyNeighborhoodWeakness(center: TraceShardId, shardRadius: Int, pos: BlockPos, radius: Int, factor: Double): Boolean {
         val states = mutableListOf<Pair<TraceShardId, TraceShardState>>()
         for (id in neighborhoodIds(center, shardRadius)) {
             val state = loadOrDefer(id, StorageOutageFrontier.Kind.EROSION, recordFailure = false) ?: return false
             states += id to state
         }
         for ((id, state) in states) {
-            state.updateWeakness(pos, factor)
+            state.updateWeakness(pos, radius, factor)
             if (state.dirty) markDirty(id)
         }
         return true
@@ -964,7 +964,7 @@ internal class LegacyTraceStorageManager(
                 val ids = neighborhoodIds(pending.centerShard, neighborhoodShardRadius(pending.radius))
                 val loaded = loadAllOrDefer(ids, StorageOutageFrontier.Kind.EROSION) ?: continue
                 val updates = loaded.map { (id, state) -> id to state.snapshot().first }
-                updates.forEach { (_, state) -> state.updateWeakness(pending.position, pending.factor) }
+                updates.forEach { (_, state) -> state.updateWeakness(pending.position, pending.radius, pending.factor) }
                 val changed = updates.filter { it.second.dirty }
                 if (!commitDeferredReplay(changed) { evictedPending.completeNeighborhoodWeakening(pending) }) break
                 replayed += cost.toInt()

@@ -2,7 +2,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../good-content-modpack}"
+PACK_INPUT="${TRACES_REFERENCE_PACK:-$ROOT/../../good-content-modpack}"
+PACK_ROOT="$(cd -- "$PACK_INPUT" && pwd -P)" || {
+  echo "reference pack directory unavailable: $PACK_INPUT" >&2
+  exit 1
+}
 DEPS="$ROOT/build/shader-compat/deps"
 SHADER_NAME="ComplementaryReimagined_r5.8.1.zip"
 SHADER_SOURCE="$PACK_ROOT/shaderpacks/$SHADER_NAME"
@@ -51,17 +55,7 @@ SHADER_SHA256="$(sha256sum "$SHADER_SOURCE" | awk '{print $1}')"
 # Only the visual runner provisions a world, once and under its own attempt directory.
 RECEIPT="$(mktemp)"
 trap 'rm -f -- "$RECEIPT"' EXIT
-cat >"$RECEIPT" <<EOF
-{
-  "minimalRuntimeMods": [
-    {"name": "Embeddium", "version": "0.3.31+mc1.20.1", "sha1": "bb2fa8f3e493af16af9160d049f96c614a1faf2f"},
-    {"name": "Oculus", "version": "mc1.20.1-1.8.0", "sha1": "984f774e71790deaec674c7587bd24e0711871b2"}
-  ],
-  "shaderPack": {"name": "$SHADER_NAME", "sha256": "$SHADER_SHA256"},
-  "shadersEnabled": true,
-  "referencePack": "$PACK_ROOT"
-}
-EOF
+python3 -B "$ROOT/scripts/shader-validation/dependency_receipt.py" "$RECEIPT" "$PACK_ROOT" "$SHADER_NAME" "$SHADER_SHA256"
 
 TRACES_REFERENCE_PACK="$PACK_ROOT" TRACES_SHADER_COMPAT=1 TRACES_SHADER_COMPAT_RECEIPT="$RECEIPT" \
   "$ROOT/scripts/visual-validation/run.sh"

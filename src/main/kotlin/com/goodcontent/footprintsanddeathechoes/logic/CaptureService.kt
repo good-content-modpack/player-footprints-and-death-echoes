@@ -11,6 +11,23 @@ import java.util.UUID
 import kotlin.math.sqrt
 import net.minecraft.world.phys.Vec3
 
+internal data class ObservedTeleport(val from: Vec3, val destination: Vec3, val requestedAt: Long) {
+    /** The event is intent. Only a bounded, near-destination observation retires the old baseline. */
+    fun confirmed(position: Vec3, now: Long): Boolean = now - requestedAt in 0L..2L &&
+        position.distanceToSqr(destination) <= 0.25 && position.distanceToSqr(destination) < position.distanceToSqr(from)
+}
+
+internal enum class CaptureEligibility { GROUNDED, AIRBORNE, SUPPRESSED }
+internal enum class CaptureStep { NONE, LANDING, CURRENT_ONLY, SEGMENT }
+
+internal fun captureStep(prior: CaptureEligibility, horizontalDistance: Double): CaptureStep = when {
+    !horizontalDistance.isFinite() -> CaptureStep.NONE
+    prior == CaptureEligibility.AIRBORNE -> CaptureStep.LANDING
+    horizontalDistance < 1.0e-6 -> CaptureStep.NONE
+    prior == CaptureEligibility.SUPPRESSED -> CaptureStep.CURRENT_ONLY
+    else -> CaptureStep.SEGMENT
+}
+
 class CaptureService(
     private val level: ServerLevel,
     private val storage: TraceStorageManager,
@@ -21,61 +38,73 @@ class CaptureService(
         var lastTick: Long,
         var sequenceId: UUID,
         var sequenceIndex: Int,
-        var onGround: Boolean,
+        var eligibility: CaptureEligibility,
         var hasTrace: Boolean,
         var distanceSinceEmission: Double,
+        var teleport: ObservedTeleport? = null,
     )
 
     private val states = HashMap<UUID, PlayerState>()
 
+    fun observeTeleport(player: ServerPlayer, from: Vec3, destination: Vec3) {
+        states[player.uuid]?.teleport = ObservedTeleport(from, destination, level.gameTime)
+    }
+
     fun onPlayerTick(player: ServerPlayer): Int {
         val uid = player.uuid
-        val state = states.getOrPut(uid) {
-            PlayerState(player.position(), level.gameTime, UUID.randomUUID(), 0, true, false, 0.0)
+        // Ground contact is the authoritative guard for footprints, not a possibly stale flight flag.
+        val currentEligibility = when {
+            player.isSwimming || player.isFallFlying || player.isSpectator -> CaptureEligibility.SUPPRESSED
+            !player.onGround() -> CaptureEligibility.AIRBORNE
+            else -> CaptureEligibility.GROUNDED
         }
-
-        val onGround = player.onGround()
-        // Ground contact is the authoritative guard for footprints.  Do not also
-        // trust the flight ability flag: it can remain set for a tick after a
-        // Creative -> Survival change and would incorrectly suppress grounded steps.
-        val suppress = player.isSwimming || player.isFallFlying || player.isSpectator
-        if (suppress || !onGround) {
+        val state = states.getOrPut(uid) {
+            PlayerState(player.position(), level.gameTime, UUID.randomUUID(), 0, currentEligibility, false, 0.0)
+        }
+        val nextPos = player.position()
+        val now = level.gameTime
+        val teleport = state.teleport
+        if (teleport != null) {
+            state.teleport = null
+            if (teleport.confirmed(nextPos, now)) {
+                breakSequence(state)
+                state.lastPos = nextPos
+                state.lastTick = now
+                state.eligibility = currentEligibility
+                return 0
+            }
+        }
+        if (currentEligibility != CaptureEligibility.GROUNDED) {
             if (state.hasTrace) breakSequence(state)
             state.lastTick = level.gameTime
-            state.onGround = onGround
+            state.eligibility = currentEligibility
             state.hasTrace = false
             state.distanceSinceEmission = 0.0
             state.lastPos = player.position()
             return 0
         }
 
-        val now = level.gameTime
         if (now <= state.lastTick) {
             return 0
         }
         state.lastTick = now
 
-        val changedDimension = player.lastPosDelta() > MAX_SEGMENT_DISTANCE ||
-            player.position().distanceTo(state.lastPos) > MAX_SEGMENT_DISTANCE
-        if (changedDimension) {
+        val priorEligibility = state.eligibility
+        state.eligibility = currentEligibility
+        val discontinuity = player.lastPosDelta() > MAX_SEGMENT_DISTANCE || nextPos.distanceTo(state.lastPos) > MAX_SEGMENT_DISTANCE
+        if (discontinuity) {
             breakSequence(state)
-            state.lastPos = player.position()
+            state.lastPos = nextPos
             return 0
         }
-
+        val movedDistance = horizontalDistance(nextPos.x, nextPos.z, state.lastPos.x, state.lastPos.z)
+        val sample = captureStep(priorEligibility, movedDistance)
+        if (sample == CaptureStep.NONE) { state.lastPos = nextPos; return 0 }
         val movement = when {
+            sample == CaptureStep.LANDING -> MovementClass.JUMP_LANDING
             player.isSprinting -> MovementClass.SPRINT
             player.isCrouching -> MovementClass.SNEAK
-            (!state.onGround && onGround) -> MovementClass.JUMP_LANDING
             else -> MovementClass.WALK
-        }
-
-        val nextPos = player.position()
-        val movedDistance = horizontalDistance(nextPos.x, nextPos.z, state.lastPos.x, state.lastPos.z)
-        if (!movedDistance.isFinite() || movedDistance < 1.0e-6) {
-            state.lastPos = nextPos
-            state.onGround = onGround
-            return 0
         }
 
         val strength = when (movement) {
@@ -91,11 +120,13 @@ class CaptureService(
                 state.sequenceId = UUID.randomUUID()
                 state.sequenceIndex = 0
             }
-            points += state.lastPos
+            points += if (sample == CaptureStep.SEGMENT) state.lastPos else nextPos
             state.hasTrace = true
             state.distanceSinceEmission = 0.0
         }
-        val sampled = sampleSegment(state.lastPos, nextPos, state.distanceSinceEmission, captureSpacing(movement), MAX_SEGMENT_POINTS - points.size)
+        val sampled = if (sample == CaptureStep.SEGMENT) {
+            sampleSegment(state.lastPos, nextPos, state.distanceSinceEmission, captureSpacing(movement), MAX_SEGMENT_POINTS - points.size)
+        } else SamplingResult(emptyList(), 0.0)
         points += sampled.points
         state.distanceSinceEmission = sampled.distanceSinceEmission
         val yaw = player.yRot.takeIf { it.isFinite() } ?: 0f
@@ -123,7 +154,6 @@ class CaptureService(
         }
         if (omitted) breakSequence(state)
         state.lastPos = nextPos
-        state.onGround = onGround
         return emitted
     }
 

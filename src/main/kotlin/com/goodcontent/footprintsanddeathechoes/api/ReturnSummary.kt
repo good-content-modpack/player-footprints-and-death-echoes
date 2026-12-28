@@ -2,8 +2,14 @@ package com.goodcontent.footprintsanddeathechoes.api
 
 import com.goodcontent.footprintsanddeathechoes.TracesMod
 import com.goodcontent.footprintsanddeathechoes.storage.AnnotationUpdateIndex
+import com.goodcontent.footprintsanddeathechoes.storage.DeathTraceSavedData
+import com.goodcontent.footprintsanddeathechoes.storage.ShardRead
+import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
 import net.minecraft.core.BlockPos
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.Tag
 import net.minecraft.server.level.ServerPlayer
+import java.util.UUID
 
 data class ReturnSummary(
     val distinctNewPathSequences: Int,
@@ -14,21 +20,34 @@ data class ReturnSummary(
     fun hasChanges(): Boolean = distinctNewPathSequences + changedNotes + bloodPools + deathEchoes > 0
 }
 
+sealed interface ReturnSummaryResult {
+    data class Ready(val summary: ReturnSummary) : ReturnSummaryResult
+    data object NoBaseline : ReturnSummaryResult
+    data object Pending : ReturnSummaryResult
+    data object Unavailable : ReturnSummaryResult
+}
+
 /** Truthful login-area changes since this player's last logout in this dimension. */
 object ReturnSummaryApi {
     private const val ROOT = "PlayerTracesReturnHistory"
     private const val RADIUS = 96
 
-    @JvmStatic fun summarize(player: ServerPlayer): ReturnSummary {
+    /** Server thread only. Pending starts/observes a cold load; callers may retry a bounded number of later ticks. */
+    @JvmStatic fun summarize(player: ServerPlayer): ReturnSummaryResult {
         val level = player.serverLevel()
         val key = level.dimension().location().toString()
         val history = player.persistentData.getCompound(PlayerTag.PERSISTED).getCompound(ROOT)
-        val cutoff = history.getLong(key)
+        val cutoff = cutoff(history, key) ?: return ReturnSummaryResult.NoBaseline
         val now = level.gameTime
-        if (!history.contains(key) || cutoff < 0 || now < cutoff) {
-            if (now < cutoff) recordLogout(player)
-            return ReturnSummary(0, 0, 0, 0)
+        if (now < cutoff) {
+            recordLogout(player)
+            return ReturnSummaryResult.NoBaseline
         }
+        return readSummary { readArea(player, cutoff) }
+    }
+
+    private fun readArea(player: ServerPlayer, cutoff: Long): ReturnSummary {
+        val level = player.serverLevel()
         val center = player.blockPosition()
         val min = BlockPos(center.x - RADIUS, center.y - RADIUS, center.z - RADIUS)
         val max = BlockPos(center.x + RADIUS, center.y + RADIUS, center.z + RADIUS)
@@ -41,11 +60,24 @@ object ReturnSummaryApi {
             annotation.createdByInternal != player.uuid && (updates.updatedAt(annotation.id)?.let { it > cutoff } == true)
         }
         val deaths = TracesMod.getRuntime(player.server).deathTraces(level)
-        val pools = deaths.poolsAfter(cutoff)
-            .count { it.x in player.x - RADIUS..player.x + RADIUS && it.z in player.z - RADIUS..player.z + RADIUS && it.ownerId != player.uuid }
-        val echoes = deaths.echoesAfter(cutoff)
-            .count { it.x in player.x - RADIUS..player.x + RADIUS && it.z in player.z - RADIUS..player.z + RADIUS && it.ownerId != player.uuid }
+        val (pools, echoes) = recentOtherDeaths(deaths, player.uuid, player.x, player.z, cutoff)
         return ReturnSummary(paths, notes, pools, echoes)
+    }
+
+    internal fun recentOtherDeaths(deaths: DeathTraceSavedData, viewer: UUID, x: Double, z: Double, cutoff: Long): Pair<Int, Int> {
+        val pools = deaths.poolsWithin(x - RADIUS, x + RADIUS, z - RADIUS, z + RADIUS)
+            .count { it.createdAt > cutoff && it.ownerId != viewer }
+        val echoes = deaths.echoesWithin(x - RADIUS, x + RADIUS, z - RADIUS, z + RADIUS)
+            .count { it.createdAt > cutoff && it.ownerId != viewer }
+        return pools to echoes
+    }
+
+    internal fun cutoff(history: CompoundTag, dimension: String): Long? =
+        if (history.contains(dimension, Tag.TAG_LONG.toInt())) history.getLong(dimension).takeIf { it >= 0 } else null
+
+    internal fun readSummary(read: () -> ReturnSummary): ReturnSummaryResult = try { ReturnSummaryResult.Ready(read()) }
+    catch (error: TraceReadUnavailableException) {
+        if (error.status == ShardRead.Loading) ReturnSummaryResult.Pending else ReturnSummaryResult.Unavailable
     }
 
     @JvmStatic fun recordLogout(player: ServerPlayer) {

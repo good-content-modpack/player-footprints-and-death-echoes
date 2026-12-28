@@ -4,7 +4,6 @@ import com.goodcontent.footprintsanddeathechoes.domain.GLOBAL_TEAM
 import com.goodcontent.footprintsanddeathechoes.dto.GuidanceBuildResult
 import com.goodcontent.footprintsanddeathechoes.dto.GuidanceRouteDto
 import com.goodcontent.footprintsanddeathechoes.storage.ShardRead
-import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import com.goodcontent.footprintsanddeathechoes.storage.TraceShardState
 import com.goodcontent.footprintsanddeathechoes.util.Geometry
@@ -15,7 +14,6 @@ import net.minecraft.world.phys.Vec3
 import com.mojang.logging.LogUtils
 import java.util.UUID
 import java.lang.ref.WeakReference
-import kotlin.math.sqrt
 
 /** Queries only publish completed snapshots. Server ticks own ALL route work and XP observations. */
 class GuidanceService(
@@ -23,9 +21,10 @@ class GuidanceService(
     private val progress: GuidanceProgressTracker = GuidanceProgressTracker(),
 ) {
     private val log = LogUtils.getLogger()
-    private data class Pin(val authority: WeakReference<TraceShardState>, val guidanceRevision: Long, val archiveRevision: Long)
+    private data class Pin(val authority: WeakReference<TraceShardState>?, val guidanceRevision: Long, val archiveRevision: Long)
     private data class Completed(val center: Vec3, val pins: Map<Pair<Int, Int>, Pin>, val result: GuidanceBuildResult)
     private data class Tile(val x: Int, val z: Int)
+    private data class ProbedTile(val region: Pair<Int, Int>, val authority: WeakReference<TraceShardState>)
     private class Source(val center: Vec3, val min: BlockPos, val max: BlockPos) {
         val pins = linkedMapOf<Pair<Int, Int>, Pin>()
         val tiles = buildList {
@@ -33,6 +32,7 @@ class GuidanceService(
         }
         val builder = GuidanceRouteWork(center)
         var tileIndex = 0
+        var probe: ProbedTile? = null
         var traceOrdinal = 0L
         var noteOrdinal = 0L
         var notesPhase = false
@@ -41,16 +41,16 @@ class GuidanceService(
         var traceCount = 0
         var noteCount = 0
     }
-    private class Follow(val route: GuidanceRouteDto, var remaining: Double, var index: Int = 0, var observed: Boolean = false)
     private class Session {
         var active: Source? = null
         var completed: Completed? = null
         var visible: GuidanceBuildResult? = null
-        var follow: Follow? = null
+        var follow: GuidanceFollowCursor? = null
         var lastBuildTick = -1
         var retryAfterTick = 0
         var lastFollowTick = 0
-        var lastPosition: Vec3? = null
+        val cadence = GuidanceCadence()
+        val motion = GuidanceMotion()
     }
     private val sessions = mutableMapOf<UUID, Session>()
     private var rotation = 0
@@ -81,24 +81,32 @@ class GuidanceService(
         return budget - remaining
     }
 
+    internal fun recordMotion(player: ServerPlayer) {
+        val session = sessions.getOrPut(player.uuid) { Session() }
+        if (session.motion.moved(player.position())) {
+            session.active = null; session.completed = null; session.visible = null; session.follow = null
+            progress.resetMovement(player.uuid)
+        }
+    }
+
     private fun advance(level: ServerLevel, player: ServerPlayer, session: Session, tick: Int, budget: Int): Int {
         var remaining = budget
-        val position = player.position()
-        if (session.lastPosition?.distanceTo(position)?.let { it > GuidanceProgressTracker.MAX_OBSERVATION_MOVEMENT } == true) {
-            // Detect per-tick discontinuities separately from elapsed-time prorating.
-            session.active = null; session.completed = null; session.visible = null; session.follow = null
-            progress.clear(player.uuid)
-        }
-        session.lastPosition = position
         val completed = session.completed
         if (completed != null && (completed.center.distanceTo(player.position()) > RADIUS_BLOCKS || !pinsValid(completed.pins))) {
             session.completed = null; session.visible = null; session.follow = null
         }
-        if (tick % CADENCE_TICKS == 0) {
-            session.follow?.let { follow ->
-                val spent = observe(player, follow, remaining, tick - session.lastFollowTick)
-                if (follow.observed) session.lastFollowTick = tick
-                remaining -= spent
+        if (session.cadence.due(tick)) {
+            val follow = session.follow
+            if (follow == null) session.cadence.serviced(tick)
+            else {
+                val slice = follow.step(player.position(), tick, remaining)
+                val observed = slice.observed
+                if (observed != null) {
+                    award(player, observed, observed.tick - session.lastFollowTick)
+                    session.lastFollowTick = observed.tick
+                    session.cadence.serviced(tick)
+                }
+                remaining -= slice.visits
             }
             val needsBuild = session.completed == null ||
                 session.completed!!.center.distanceTo(player.position()) >= REBUILD_DISTANCE ||
@@ -109,7 +117,7 @@ class GuidanceService(
             }
         }
         val active = session.active ?: return budget - remaining
-        if (!pinsValid(active.pins) || active.center.distanceTo(player.position()) > MAX_SNAPSHOT_MOVEMENT) {
+        if (!pinsValid(active.pins, active.probe) || active.center.distanceTo(player.position()) > MAX_SNAPSHOT_MOVEMENT) {
             session.active = null
             return budget - remaining
         }
@@ -136,7 +144,8 @@ class GuidanceService(
                     val remaining = requireNotNull(active.builder.routeDistance(route.targetAnnotationId))
                     progress.seed(player.uuid, player.position(), route, remaining)
                     session.lastFollowTick = tick
-                    Follow(route, remaining)
+                    session.cadence.serviced(tick)
+                    GuidanceFollowCursor(route, remaining)
                 }
             }
         }
@@ -148,20 +157,34 @@ class GuidanceService(
         var visited = 0
         while (visited < budget && source.tileIndex < source.tiles.size) {
             val tile = source.tiles[source.tileIndex]
-            val region = Geometry.worldToShard(BlockPos(tile.x shl 4, 0, tile.z shl 4))
-            visited++
-            val state = when (val read = storage.guidanceShard(region.first, region.second)) {
-                is ShardRead.Present -> read.value
-                ShardRead.Absent -> { source.tileIndex++; source.traceOrdinal = 0; source.noteOrdinal = 0; source.notesPhase = false; continue }
-                else -> return visited
+            val alreadyProbed = source.probe
+            val state: TraceShardState
+            if (alreadyProbed != null) {
+                // The exact partial-tile incarnation was revalidated at slice entry.
+                state = alreadyProbed.authority.get() ?: return visited
+            } else {
+                val region = Geometry.worldToShard(BlockPos(tile.x shl 4, 0, tile.z shl 4))
+                visited++
+                state = when (val read = storage.guidanceShard(region.first, region.second)) {
+                    is ShardRead.Present -> read.value
+                    ShardRead.Absent -> {
+                        val prior = source.pins.putIfAbsent(region, Pin(null, 0, 0))
+                        if (prior?.authority != null) return visited
+                        source.tileIndex++
+                        continue
+                    }
+                    else -> return visited
+                }
+                val authority = WeakReference(state)
+                val prior = source.pins.putIfAbsent(region, Pin(authority, state.guidanceRevision(), state.archiveRevision()))
+                if (prior != null && !pinMatches(prior, state)) return visited
+                source.probe = ProbedTile(region, authority)
+                if (visited == budget) return visited
             }
-            val pin = Pin(WeakReference(state), state.guidanceRevision(), state.archiveRevision())
-            val prior = source.pins.putIfAbsent(region, pin)
-            if (prior != null && !pinMatches(prior, state)) return visited // invalidated; discarded by the next tick
-            if (visited == budget) return visited
             if (!source.notesPhase) {
                 val next = state.nextTraceInTile(tile.x, tile.z, source.traceOrdinal)
                 if (next != null) {
+                    visited++
                     source.traceOrdinal = next.first
                     val t = next.second
                     val p = t.blockPos
@@ -170,28 +193,26 @@ class GuidanceService(
                         if (source.traceCount == MAX_INPUT_TRACES) { source.tooDense = true; return visited }
                         source.builder.addTrace(t); source.traceCount++
                     }
-                    visited++
                     continue
                 }
                 source.notesPhase = true
             }
             val next = state.nextAnnotationInTile(tile.x, tile.z, source.noteOrdinal)
             if (next != null) {
+                visited++
                 val note = next.second
                 val p = note.position
                 if (p.x in source.min.x..source.max.x && p.y in source.min.y..source.max.y &&
                     p.z in source.min.z..source.max.z && note.team == GLOBAL_TEAM && note.createdByInternal != player.uuid) {
-                    try {
-                        if (note.revision > storage.getSeen(player.uuid, note.id)) {
-                            if (source.noteCount == MAX_INPUT_NOTES) { source.tooDense = true; return visited }
-                            source.builder.addAnnotation(note); source.noteCount++
-                        }
-                    } catch (_: TraceReadUnavailableException) { return visited }
+                    if (note.revision > state.seenRevision(player.uuid, note.id)) {
+                        if (source.noteCount == MAX_INPUT_NOTES) { source.tooDense = true; return visited }
+                        source.builder.addAnnotation(note); source.noteCount++
+                    }
                 }
                 source.noteOrdinal = next.first
-                visited++
             } else {
                 source.tileIndex++
+                source.probe = null
                 source.traceOrdinal = 0; source.noteOrdinal = 0; source.notesPhase = false
             }
         }
@@ -199,43 +220,33 @@ class GuidanceService(
         return visited
     }
 
-    private fun pinsValid(pins: Map<Pair<Int, Int>, Pin>): Boolean = pins.all { (region, pin) ->
-        when (val read = storage.guidanceShard(region.first, region.second)) {
-            is ShardRead.Present -> pinMatches(pin, read.value)
-            else -> false
+    private fun pinsValid(pins: Map<Pair<Int, Int>, Pin>, partial: ProbedTile? = null): Boolean {
+        for ((region, pin) in pins) {
+            if (partial?.region == region) continue
+            when (val read = storage.guidanceShard(region.first, region.second)) {
+                is ShardRead.Present -> if (!pinMatches(pin, read.value)) return false
+                ShardRead.Absent -> if (pin.authority != null) return false
+                else -> return false
+            }
         }
+        if (partial == null) return true
+        val read = storage.guidanceShard(partial.region.first, partial.region.second)
+        return read is ShardRead.Present && partial.authority.get() === read.value &&
+            pinMatches(pins.getValue(partial.region), read.value)
     }
 
     private fun pinMatches(pin: Pin, state: TraceShardState): Boolean =
-        if (pin.authority.get() === state) state.guidanceRevision() == pin.guidanceRevision
+        if (pin.authority?.get() === state) state.guidanceRevision() == pin.guidanceRevision
         else state.archiveRevision() == pin.archiveRevision && state.guidanceRevision() == 0L
 
-    private fun observe(player: ServerPlayer, follow: Follow, budget: Int, elapsedTicks: Int): Int {
-        if (budget <= 0) return 0
-        var visits = 0
-        follow.observed = false
-        val path = follow.route.path
-        while (visits < budget && follow.index < path.lastIndex) {
-            val from = path[follow.index]
-            val to = path[follow.index + 1]
-            visits++
-            val dx = player.x - to.x; val dy = player.y - to.y; val dz = player.z - to.z
-            if (dx * dx + dy * dy + dz * dz > GuidanceProgressTracker.ROUTE_REACH * GuidanceProgressTracker.ROUTE_REACH) break
-            val px = from.x - to.x; val py = from.y - to.y; val pz = from.z - to.z
-            follow.remaining = (follow.remaining - sqrt(px * px + py * py + pz * pz)).coerceAtLeast(0.0)
-            follow.index++
-        }
-        if (visits == budget && follow.index < path.lastIndex) return visits // incomplete observation cannot award XP
-        val remaining = follow.route.copy(path = path.subList(follow.index, path.size))
-        val reward = progress.observeRemaining(player.uuid, player.position(), remaining, follow.remaining, elapsedTicks)
-        follow.observed = true
+    private fun award(player: ServerPlayer, observed: GuidanceFollowCursor.Observed, elapsedTicks: Int) {
+        val route = observed.route
+        val reward = progress.observeRemaining(player.uuid, observed.position, route, observed.remaining, elapsedTicks)
         if (reward.experience > 0) {
             player.giveExperiencePoints(reward.experience)
             log.info("TRACES_GUIDANCE_XP player={} annotation={} revision={} awarded={} advancedDistance={}",
-                player.gameProfile.name, follow.route.targetAnnotationId, follow.route.targetRevision,
-                reward.experience, reward.advancedDistance)
+                player.gameProfile.name, route.targetAnnotationId, route.targetRevision, reward.experience, reward.advancedDistance)
         }
-        return visits
     }
 
     private fun source(level: ServerLevel, position: Vec3): Source {
@@ -245,7 +256,7 @@ class GuidanceService(
             BlockPos(center.x + radius, level.maxBuildHeight - 1, center.z + radius))
     }
 
-    fun clearProgress(player: ServerPlayer) { sessions.remove(player.uuid); progress.clear(player.uuid) }
+    fun resetPlayerObservation(player: ServerPlayer) { sessions.remove(player.uuid); progress.resetMovement(player.uuid) }
 
     companion object {
         const val RADIUS_BLOCKS = 72

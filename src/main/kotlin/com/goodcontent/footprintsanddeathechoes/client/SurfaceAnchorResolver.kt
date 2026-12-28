@@ -3,6 +3,9 @@ package com.goodcontent.footprintsanddeathechoes.client
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
 import com.goodcontent.footprintsanddeathechoes.domain.TraceKind
+import com.goodcontent.footprintsanddeathechoes.logic.CAPTURED_TRACE_OFFSET
+import com.goodcontent.footprintsanddeathechoes.logic.collisionTopAt
+import net.minecraft.world.phys.shapes.VoxelShape
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.client.renderer.LevelRenderer
 import net.minecraft.core.BlockPos
@@ -56,10 +59,11 @@ object SurfaceAnchorResolver {
             val light = LevelRenderer.getLightColor(level, BlockPos.containing(centerX, trace.y, centerZ))
             return flatQuad(centerX, trace.y + SURFACE_OFFSET, centerZ, angle, width, length, light)
         }
+        if (!level.hasChunkAt(support.position)) return null
         val state = level.getBlockState(support.position)
         if (state.isAir || BuiltInRegistries.BLOCK.getKey(state.block) != support.blockId) return null
         val shape = state.getCollisionShape(level, support.position)
-        if (shape.isEmpty) return null
+        if (!matchesFootprintSurface(shape, trace.x - support.position.x, trace.y - support.position.y, trace.z - support.position.z)) return null
         val light = LevelRenderer.getLightColor(level, support.position.above())
         return flatQuad(centerX, trace.y + SURFACE_OFFSET, centerZ, angle, width, length, light)
     }
@@ -70,7 +74,7 @@ object SurfaceAnchorResolver {
     fun annotationQuad(level: Level, target: BlockPos): SurfaceQuad? {
         val state = level.getBlockState(target)
         val shape = state.getCollisionShape(level, target)
-        val surfaceY = if (shape.isEmpty) target.y + 1.0 else target.y + shape.max(Direction.Axis.Y)
+        val surfaceY = target.y + annotationSurface(shape)
         val light = LevelRenderer.getLightColor(level, target.above())
         return flatQuad(
             target.x + 0.5,
@@ -82,6 +86,13 @@ object SurfaceAnchorResolver {
             light,
         )
     }
+
+    internal fun matchesFootprintSurface(shape: VoxelShape, localX: Double, capturedLocalY: Double, localZ: Double): Boolean {
+        val top = collisionTopAt(shape, localX, localZ) ?: return false
+        return kotlin.math.abs(top + CAPTURED_TRACE_OFFSET - capturedLocalY) <= 0.018
+    }
+
+    internal fun annotationSurface(shape: VoxelShape): Double = collisionTopAt(shape, 0.5, 0.5) ?: 1.0
 
     private fun quad(
         level: Level,

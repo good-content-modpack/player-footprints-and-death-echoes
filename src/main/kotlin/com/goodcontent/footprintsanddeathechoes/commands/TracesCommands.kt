@@ -2,19 +2,21 @@ package com.goodcontent.footprintsanddeathechoes.commands
 
 import com.goodcontent.footprintsanddeathechoes.TracesMod
 import com.goodcontent.footprintsanddeathechoes.logic.TraceQueryService
-import com.google.gson.GsonBuilder
 import com.mojang.brigadier.arguments.StringArgumentType
 import com.mojang.brigadier.arguments.FloatArgumentType
 import net.minecraft.ChatFormatting
 import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
 import net.minecraft.network.chat.Component
-import java.util.Locale
-import java.util.UUID
+import java.util.WeakHashMap
+import net.minecraft.server.MinecraftServer
+import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
 
 import net.minecraftforge.event.RegisterCommandsEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 object TracesCommands {
+    private val exportCooldowns = WeakHashMap<MinecraftServer, TraceExportCooldown>()
+
     @SubscribeEvent
     fun onRegisterCommands(event: RegisterCommandsEvent) {
         val dispatcher = event.dispatcher
@@ -22,6 +24,7 @@ object TracesCommands {
             Commands.literal("footprintsanddeathechoes")
                 .then(
                     Commands.literal("debug")
+                        .requires { it.hasPermission(2) }
                         .then(
                             Commands.literal("stats").executes { ctx ->
                                 val server = ctx.source.server
@@ -35,10 +38,12 @@ object TracesCommands {
                                 val source = ctx.source
                                 val player = source.player ?: return@executes 0
                                 val level = player.serverLevel()
-                                val min = player.blockPosition().offset(-24, 0, -24)
-                                val max = player.blockPosition().offset(24, 255, 24)
+                                val (min, max) = traceColumnBounds(player.blockPosition(), 24, level.minBuildHeight, level.maxBuildHeight)
                                 val storage = TracesMod.storageFor(source.server, level)
-                                val count = storage.queryAnnotations(min, max).size
+                                val count = try { storage.queryAnnotations(min, max).size } catch (_: TraceReadUnavailableException) {
+                                    source.sendFailure(Component.literal("Trace archive unavailable; try again shortly"))
+                                    return@executes 0
+                                }
                                 source.sendSystemMessage(Component.literal("annotations nearby: ${count}"))
                                 1
                             }
@@ -47,10 +52,9 @@ object TracesCommands {
                             Commands.literal("probe").executes { ctx ->
                                 val source = ctx.source
                                 val player = source.player ?: return@executes 0
-                                val query = TraceQueryService().trafficPotential(player.serverLevel(), player.blockPosition())
-                                val msg = "trace probe traces=${query.traceCount} alive=${query.aliveCount} seq=${query.sequenceCount} mean=${query.meanStrength} " +
-                                    "localStrength=${query.localSurvivingStrength} regionStrength=${query.regionalSurvivingStrength} serverStrength=${query.serverSurvivingStrength} " +
-                                    "regionalShare=${query.regionalShare} serverShare=${query.serverShare} pct=${query.percentile}"
+                                val msg = com.goodcontent.footprintsanddeathechoes.item.trafficProbeReport {
+                                    TraceQueryService().trafficPotential(player.serverLevel(), player.blockPosition())
+                                }
                                 source.sendSystemMessage(Component.literal(msg).withStyle(ChatFormatting.GREEN))
                                 1
                             }
@@ -72,64 +76,56 @@ object TracesCommands {
                         .then(
                             Commands.literal("annotation").then(
                                 Commands.argument("id", StringArgumentType.string()).executes { ctx ->
-                                    val id = runCatching { UUID.fromString(StringArgumentType.getString(ctx, "id")) }.getOrNull()
-                                    if (id == null) {
-                                        ctx.source.sendSystemMessage(Component.literal("annotation id is not a valid uuid"))
-                                        return@executes 0
-                                    }
                                     val player = ctx.source.player ?: return@executes 0
-                                    val runtime = TracesMod.getRuntime(player.server)
-                                    val annotation = runtime.storage(player.serverLevel()).annotationById(id)
-                                    if (annotation == null) {
-                                        ctx.source.sendSystemMessage(Component.literal("annotation not found"))
-                                    } else {
-                                        val msg = "annotation ${annotation.id} revision=${annotation.revision} text=${annotation.text}"
-                                        ctx.source.sendSystemMessage(Component.literal(msg))
-                                    }
-                                    1
+                                    executeAnnotationLookup(StringArgumentType.getString(ctx, "id"),
+                                        { id -> TracesMod.getRuntime(player.server).storage(player.serverLevel()).annotationById(id) },
+                                        { ctx.source.sendSystemMessage(Component.literal(it)) },
+                                        { ctx.source.sendFailure(Component.literal(it)) })
                                 }
                             )
                         )
                 )
                 .then(
-                    Commands.literal("export").then(
-                        Commands.argument("format", StringArgumentType.word())
-                            .executes { ctx ->
-                                val player = ctx.source.player ?: return@executes 0
-                                val fmt = StringArgumentType.getString(ctx, "format").lowercase(Locale.ROOT)
-                                val level = player.serverLevel()
-                                val runtime = TracesMod.getRuntime(player.server)
-                                val min = player.blockPosition().offset(-160, 0, -160)
-                                val max = player.blockPosition().offset(160, 255, 160)
-                                val traces = runtime.storage(level).queryTraces(min, max)
-                                when (fmt) {
-                                    "json" -> {
-                                        val obj = mapOf(
-                                            "traceCount" to traces.size,
-                                            "avgStrength" to (traces.map { it.strength }.average().takeIf { !it.isNaN() } ?: 0.0),
-                                        )
-                                        val json = GsonBuilder().setPrettyPrinting().create().toJson(obj)
-                                        ctx.source.sendSystemMessage(Component.literal(json))
-                                    }
-                                    "csv" -> {
-                                        val lines = StringBuilder("id,x,y,z,strength\n")
-                                        traces.forEach { t ->
-                                            lines.append(t.id).append(',').append(t.blockPos.x).append(',').append(t.blockPos.y)
-                                                .append(',').append(t.blockPos.z).append(',').append(t.strength).append('\n')
-                                        }
-                                        ctx.source.sendSystemMessage(Component.literal(lines.toString()))
-                                    }
-                                    else -> {
-                                        ctx.source.sendSystemMessage(Component.literal("format must be json or csv"))
-                                    }
-                                }
-                                1
+                    Commands.literal("export").requires { it.hasPermission(2) }.then(
+                        Commands.argument("format", StringArgumentType.word()).executes { ctx ->
+                            val source = ctx.source
+                            val format = traceExportFormat(StringArgumentType.getString(ctx, "format"), source.hasPermission(2))
+                            if (format == null) {
+                                source.sendFailure(Component.literal("format must be json or csv"))
+                                return@executes 0
                             }
+                            val player = source.player ?: return@executes 0
+                            val admission = synchronized(exportCooldowns) { exportCooldowns.getOrPut(player.server) { TraceExportCooldown() } }
+                            if (!admission.admit(player.uuid, player.server.overworld().gameTime)) {
+                                source.sendFailure(Component.literal("Trace export is on cooldown; try again shortly"))
+                                return@executes 0
+                            }
+                            val level = player.serverLevel()
+                            val (min, max) = traceColumnBounds(player.blockPosition(), 160, level.minBuildHeight, level.maxBuildHeight)
+                            val storage = TracesMod.getRuntime(player.server).storage(level)
+                            val sample = try { sampleTraceExport(min, max, storage::maintenanceTile) }
+                            catch (_: TraceReadUnavailableException) {
+                                source.sendFailure(Component.literal("Trace archive unavailable; try again shortly"))
+                                return@executes 0
+                            }
+                            source.sendSystemMessage(Component.literal(formatTraceExport(sample, format)))
+                            if (sample.truncated && format == TraceExportFormat.CSV)
+                                source.sendSystemMessage(Component.literal("Export limited to 128 matching rows and 4096 examined records"))
+                            1
+                        }
                     )
                 )
                 .then(
                     Commands.literal("dev")
-                        .requires { com.goodcontent.footprintsanddeathechoes.server.TraceVisualFixtureGuard.allows(it.level) }
+                        .requires { source ->
+                            val player = source.player
+                            player != null && traceFixtureCommandAllowed(
+                                com.goodcontent.footprintsanddeathechoes.server.TraceVisualFixtureGuard.allows(source.level),
+                                source.hasPermission(2),
+                                !source.server.isDedicatedServer && !source.server.isPublished &&
+                                    source.server.isSingleplayerOwner(player.gameProfile),
+                            )
+                        }
                         .then(
                             Commands.literal("preparecapture")
                                 .executes { ctx ->
@@ -155,9 +151,10 @@ object TracesCommands {
                             Commands.literal("verifycapture")
                                 .executes { ctx ->
                                     val player = ctx.source.player ?: return@executes 0
-                                    TracesMod.getRuntime(player.server).verifyPlayerCaptureFixture(player.serverLevel(), player)
-                                    ctx.source.sendSuccess({ Component.literal("player capture verified") }, false)
-                                    1
+                                    runTraceFixtureCommand({ ctx.source.sendFailure(Component.literal(it)) }) {
+                                        TracesMod.getRuntime(player.server).verifyPlayerCaptureFixture(player.serverLevel(), player)
+                                        ctx.source.sendSuccess({ Component.literal("player capture verified") }, false)
+                                    }
                                 }
                         )
                         .then(
@@ -172,8 +169,9 @@ object TracesCommands {
                             Commands.literal("deathview")
                                 .executes { ctx ->
                                     val player = ctx.source.player ?: return@executes 0
-                                    TracesMod.getRuntime(player.server).prepareDeathTraceView(player.serverLevel(), player)
-                                    1
+                                    runTraceFixtureCommand({ ctx.source.sendFailure(Component.literal(it)) }) {
+                                        TracesMod.getRuntime(player.server).prepareDeathTraceView(player.serverLevel(), player)
+                                    }
                                 }
                         )
                         .then(

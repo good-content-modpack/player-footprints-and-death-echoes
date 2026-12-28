@@ -7,6 +7,8 @@ import com.goodcontent.footprintsanddeathechoes.echo.EchoEncoding
 import com.goodcontent.footprintsanddeathechoes.echo.EchoFrame
 import com.goodcontent.footprintsanddeathechoes.echo.EchoRoot
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 object AnnotationEchoValidation {
     const val MAX_FRAMES = 60
@@ -19,9 +21,9 @@ object AnnotationEchoValidation {
         require(clip.sampleRate == EchoClip.SAMPLE_RATE) { "gesture must use 20 Hz sampling" }
         require(clip.frames.size in 1..MAX_FRAMES) { "gesture must contain 1 to 60 frames" }
         require(clip.channelCount == EchoClip.BONE_CHANNEL_COUNT) { "gesture bone channel count is invalid" }
+        clip.validateBoneTransforms()
         require(clip.frames.all { frame ->
-            abs(frame.root.x) <= MAX_ROOT_MOVEMENT && abs(frame.root.y) <= MAX_ROOT_MOVEMENT && abs(frame.root.z) <= MAX_ROOT_MOVEMENT &&
-                frame.channels.all { it.isFinite() && it in -2048f..2048f }
+            abs(frame.root.x) <= MAX_ROOT_MOVEMENT && abs(frame.root.y) <= MAX_ROOT_MOVEMENT && abs(frame.root.z) <= MAX_ROOT_MOVEMENT
         }) { "gesture movement is out of bounds" }
         return clip
     }
@@ -33,12 +35,16 @@ object AnnotationClipTools {
     fun normalize(clip: EchoClip, anchor: ClipAnchor): EchoClip {
         require(clip.encoding == EchoEncoding.BONE) { "only bone clips can be normalized" }
         val origin = if (anchor == ClipAnchor.START) clip.frames.first().root else clip.frames.last().root
+        val cosine = cos(origin.bodyYaw)
+        val sine = sin(origin.bodyYaw)
         return EchoClip(clip.encoding, clip.sampleRate, clip.topology.copyOf(), clip.frames.map { frame ->
+            val x = frame.root.x - origin.x
+            val z = frame.root.z - origin.z
             EchoFrame(
                 EchoRoot(
-                    frame.root.x - origin.x,
+                    x * cosine + z * sine,
                     frame.root.y - origin.y,
-                    frame.root.z - origin.z,
+                    -x * sine + z * cosine,
                     relativeAngle(frame.root.bodyYaw, origin.bodyYaw),
                     relativeAngle(frame.root.headYaw, origin.headYaw),
                 ),
@@ -56,9 +62,11 @@ object AnnotationClipTools {
                 a.channels.indices.any { abs(a.channels[it] - b.channels[it]) > epsilon }
 
         var first = 0
-        while (first + 1 < clip.frames.lastIndex && !changed(clip.frames[first], clip.frames[first + 1])) first++
+        val opening = clip.frames.first()
+        while (first + 1 < clip.frames.lastIndex && !changed(opening, clip.frames[first + 1])) first++
         var last = clip.frames.lastIndex
-        while (last - 1 > first && !changed(clip.frames[last - 1], clip.frames[last])) last--
+        val closing = clip.frames.last()
+        while (last - 1 > first && !changed(clip.frames[last - 1], closing)) last--
         return EchoClip(clip.encoding, clip.sampleRate, clip.topology.copyOf(), clip.frames.subList(first, last + 1))
     }
 

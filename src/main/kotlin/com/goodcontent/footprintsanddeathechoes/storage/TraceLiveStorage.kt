@@ -56,12 +56,12 @@ internal data class LocatedTraceNote(val shard: TraceShardId, val state: TraceSh
 
 internal fun resolveTraceNote(
     id: UUID, candidate: TraceShardId?, catalog: MutableMap<UUID, TraceShardId>,
-    read: (TraceShardId) -> TraceShardState,
+    read: (TraceShardId) -> TraceShardState?,
 ): LocatedTraceNote? {
     val shard = candidate ?: return null
     val state = read(shard) // Unknown/read failures must not become absence or invalidate the catalog.
-    val note = state.annotationById(id)
-    if (note == null) {
+    val note = state?.annotationById(id)
+    if (state == null || note == null) {
         catalog.remove(id, shard)
         return null
     }
@@ -71,23 +71,36 @@ internal fun resolveTraceNote(
     return LocatedTraceNote(shard, state, note)
 }
 
+private const val SNAPSHOT_COPY_BYTES_PER_TICK = 64L * 1024 * 1024 // at least one maximum-size shard
+
+/** Soft CPU estimate (encoded bytes) shared across dimensions, separate from queued and dirty ownership. */
+internal class SnapshotCopyWindow(private val limit: Long = SNAPSHOT_COPY_BYTES_PER_TICK) {
+    private var tick = Int.MIN_VALUE
+    private var remaining = limit
+    fun charge(now: Int, bytes: Long): Boolean {
+        if (now != tick) { tick = now; remaining = limit }
+        if (bytes <= 0 || bytes > remaining) return false
+        remaining -= bytes
+        return true
+    }
+}
+
 /** Shared by ALL dimensions of a server; workers receive only immutable bytes and paths. */
 class TraceIoCoordinator(private val queueByteLimit: () -> Long = { 128L * 1024L * 1024L }) {
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { job ->
         Thread(job, "better-traces-archive-io").apply { isDaemon = true }
     }
     private val budget = TraceAuthorityBudget()
+    private val snapshotCopies = SnapshotCopyWindow()
+    @Synchronized internal fun chargeSnapshot(tick: Int, bytes: Long): Boolean = snapshotCopies.charge(tick, bytes)
     private val stagedExtra = mutableMapOf<TraceShardId, Long>()
     @Synchronized fun reserve(bytes: Int, maxCount: Int, maxBytes: Long): Boolean =
         budget.reserveQueue(bytes, maxCount, maxBytes)
-    @Synchronized fun reserveWrite(bytes: Int, maxCount: Int, maxBytes: Long): Boolean =
-        budget.reserveQueue(bytes, maxCount, maxBytes, write = true)
     @Synchronized fun reserveNote(bytes: Int, maxCount: Int, maxBytes: Long): Boolean =
         budget.reserveQueue(bytes, maxCount, maxBytes, note = true)
     @Synchronized fun release(bytes: Int) = budget.releaseQueue(bytes)
     @Synchronized fun releaseNote(bytes: Int) = budget.releaseQueue(bytes, note = true)
     @Synchronized fun releaseReconciliationRead(bytes: Int) = budget.releaseBorrowedRead(bytes)
-    @Synchronized fun resize(bytes: Int, exact: Int, maxBytes: Long): Boolean = budget.resizeQueue(bytes, exact, maxBytes)
     @Synchronized fun reserveDirty(id: TraceShardId, projected: Long, count: Int, bytes: Long): Boolean =
         budget.reserveDirty(id, projected + (stagedExtra[id] ?: 0L), count, bytes)
     @Synchronized fun stageExtra(id: TraceShardId, bytes: Long) { check(id !in stagedExtra); stagedExtra[id] = bytes }
@@ -133,7 +146,9 @@ internal object LiveTraceRoot {
     private const val SCHEMA = "player-footprints-and-death-echoes-v4\n"
     private val SHARD = Regex("r\\.(-?\\d+)\\.(-?\\d+)\\.traces(?:\\.manifest(?:\\.bak)?)?")
 
-    fun open(root: Path, dimension: ResourceLocation): Set<Pair<Int, Int>> {
+    fun open(root: Path, dimension: ResourceLocation): Set<Pair<Int, Int>> = open(root, dimension, TraceArchive::forceDirectory)
+
+    internal fun open(root: Path, dimension: ResourceLocation, preflight: (Path) -> Unit): Set<Pair<Int, Int>> {
         val oldDimension = root.parent.resolve("traces").resolve(dimension.namespace).resolve(dimension.path)
         if (directoryExists(oldDimension) && Files.list(oldDimension).use { it.findAny().isPresent }) {
             throw UnsupportedRootException("Legacy trace data at $oldDimension; explicit recovery is required")
@@ -144,17 +159,20 @@ internal object LiveTraceRoot {
             val expected = SCHEMA.toByteArray(Charsets.UTF_8)
             val observed = Files.newInputStream(marker, LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(expected.size + 1) }
             if (!observed.contentEquals(expected)) throw UnsupportedRootException("Unsupported trace root schema: $marker")
+            // Confirm the opened authority even after an interrupted initial schema publication.
+            preflight(root)
         } else {
             if (hasRoot && Files.list(root).use { it.findAny().isPresent }) {
                 throw UnsupportedRootException("Populated trace root without v4 schema: $root")
             }
             Files.createDirectories(root)
-            FileChannel.open(marker, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { out ->
+            preflight(root)
+            FileChannel.open(marker, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { out ->
                 val buffer = ByteBuffer.wrap(SCHEMA.toByteArray(Charsets.UTF_8))
                 while (buffer.hasRemaining()) out.write(buffer)
                 out.force(true)
             }
-            FileChannel.open(root, StandardOpenOption.READ).use { it.force(true) }
+            TraceArchive.forceDirectory(root)
         }
         val directory = root.resolve(dimension.namespace).resolve(dimension.path)
         if (!directoryExists(directory)) return emptySet()
@@ -263,14 +281,20 @@ class TraceStorageManager(
     private data class PendingNote(
         val id: UUID, val shard: TraceShardId, val requestId: UUID,
         val next: TraceAnnotation?, val previous: TraceAnnotation?, val expectedRevision: Int?,
-        val size: Int, val payload: ByteArray, var future: Future<Boolean>, val publishedRevision: Long,
-        val previousDirtyBytes: Long?,
+        val size: Int, var future: Future<NoteWriteOutcome>, val publishedRevision: Long,
+        val capturedGeneration: Long,
         val completion: (NoteMutationResult) -> Unit,
+        var payload: ByteArray? = null,
         var reconciliation: Future<ShardRead<TraceShardState>>? = null,
         var indeterminateReported: Boolean = false,
         var retryAtTick: Long = 0L,
         var nextRecoveryTick: Long = 0L,
     )
+
+    private sealed interface NoteWriteOutcome {
+        data class Attempted(val payload: ByteArray, val durable: Boolean) : NoteWriteOutcome
+        data class NotPublished(val error: Exception) : NoteWriteOutcome
+    }
 
     private fun idFor(position: BlockPos): TraceShardId {
         val (x, z) = Geometry.worldToShard(position)
@@ -329,10 +353,7 @@ class TraceStorageManager(
         if (id in conflicts) return ShardRead.Unavailable("conflicting published revision for $id; manual recovery required")
         loaded[id]?.let { return ShardRead.Present(it) }
         unavailable[id]?.let { return it }
-        if (id !in discovered && id !in reads) {
-            if (!makeRoom(id)) { paused = true; return ShardRead.Unavailable("dirty shard cache is pinned") }
-            return TraceShardState().also { loaded[id] = it; summaries.acceptLoaded(id, it) }.let { ShardRead.Absent }
-        }
+        if (id !in discovered && id !in reads) return ShardRead.Absent
         val read = reads[id]
         if (read == null) {
             val archivePath = path(id)
@@ -345,22 +366,13 @@ class TraceStorageManager(
             ShardRead.Unavailable("$id: ${error.cause?.message ?: error.message}")
         } finally { io.release(READ_SLOT_BYTES) }
         return when (result) {
-            is ShardRead.Present -> {
-                if (!makeRoom(id)) { paused = true; ShardRead.Unavailable("dirty shard cache is pinned") }
-                else {
-                    loaded[id] = result.value
-                    // The bounded summary cursor rebuilds the note-ID catalog; never walk a
-                    // 64 MiB shard inline on the server thread merely because its read completed.
-                    summaries.acceptLoaded(id, result.value)
-                    ShardRead.Present(result.value)
-                }
-            }
+            is ShardRead.Present -> admitPresentShard(loaded, id, result.value, ::makeRoom, summaries::acceptLoaded)
+                ?: ShardRead.Unavailable("dirty shard cache is pinned").also { paused = true }
             ShardRead.Absent -> {
                 if (id in discovered) {
                     val missing = ShardRead.Corrupt("Discovered shard $id has no valid manifest")
                     unavailable[id] = missing; paused = true; missing
-                } else if (!makeRoom(id)) { paused = true; ShardRead.Unavailable("dirty shard cache is pinned") }
-                else TraceShardState().also { loaded[id] = it; summaries.acceptLoaded(id, it) }.let { ShardRead.Absent }
+                } else ShardRead.Absent
             }
             ShardRead.Loading -> ShardRead.Loading
             is ShardRead.Unavailable, is ShardRead.Corrupt, is ShardRead.Unsupported -> {
@@ -369,10 +381,17 @@ class TraceStorageManager(
             }
         }
     }
-    private fun materialized(id: TraceShardId): TraceShardState = when (val result = shard(id)) {
+    private fun readable(id: TraceShardId): TraceShardState? = when (val result = shard(id)) {
         is ShardRead.Present -> result.value
-        ShardRead.Absent -> loaded.getValue(id)
+        ShardRead.Absent -> null
         else -> throw TraceReadUnavailableException(result)
+    }
+    private fun materialized(id: TraceShardId): TraceShardState? {
+        readable(id)?.let { return it }
+        if (!makeRoom(id)) { paused = true; return null }
+        // Read-only absence does not occupy cache or summary capacity. A real mutation
+        // will schedule its summary using the normal callbacks.
+        return TraceShardState().also { loaded[id] = it }
     }
     private fun makeRoom(id: TraceShardId): Boolean {
         if (id in loaded) return true
@@ -404,13 +423,8 @@ class TraceStorageManager(
             else -> throw TraceReadUnavailableException(read)
         }
 
-    fun guidanceShard(regionX: Int, regionZ: Int): ShardRead<TraceShardState> {
-        val id = TraceShardId(dimensionName, regionX, regionZ)
-        return when (val result = shard(id)) {
-            ShardRead.Absent -> ShardRead.Present(loaded.getValue(id)) // proven absence, now a pinned empty live shard
-            else -> result
-        }
-    }
+    fun guidanceShard(regionX: Int, regionZ: Int): ShardRead<TraceShardState> =
+        shard(TraceShardId(dimensionName, regionX, regionZ))
 
     fun readTile(x: Int, z: Int): ShardRead<TraceTileSnapshot> = when (val result = shard(idForChunk(x, z))) {
         is ShardRead.Present -> ShardRead.Present(result.value.traceTileSnapshot(x, z))
@@ -448,7 +462,8 @@ class TraceStorageManager(
     private fun mayMutate(id: TraceShardId): TraceShardState? {
         if (closed || paused || failure != null || id in conflicts || io.backlog().first >= config.saveQueueMax.get()) return null
         val state = try { materialized(id) } catch (_: TraceReadUnavailableException) { return null }
-        return state
+        // Leave room for the reserved note revision and a later merged snapshot, without wrapping the archive counter.
+        return state?.takeIf { it.archiveRevision() < Long.MAX_VALUE - 2L }
     }
     fun addFootTrace(trace: FootTrace): Boolean {
         require(trace.levelKey == dimensionName)
@@ -462,7 +477,7 @@ class TraceStorageManager(
         // Estimate admission without encoding the shard for every capture.
         // Five bytes of block/accounting overhead and a possible new 16-byte tile revision.
         val addedBytes = traceStorageBytes(trace) + 5L + 16L
-        if (state == null || state.counts().first >= 500_000 ||
+        if (state == null || !state.canAdvanceTiles(1) || state.counts().first >= 500_000 ||
             estimatedBytes(state) + addedBytes > 64L * 1024 * 1024 ||
             !io.reserveDirty(id, estimatedBytes(state) + addedBytes, config.saveQueueMax.get(), MAX_PENDING_BYTES)) {
             rejectedCaptures++
@@ -497,6 +512,17 @@ class TraceStorageManager(
             }
         } catch (error: Exception) { if (!state.dirty) io.restoreDirty(id, prior); throw error }
     }
+    internal fun washBefore(pos: BlockPos, eventTime: Long): Boolean {
+        val id = idFor(pos)
+        if (shard(id) == ShardRead.Absent) return true
+        val pin = pinFoot(id) ?: return false
+        return try {
+            pin.state.washBefore(pos, eventTime).also {
+                if (pin.state.currentGeneration() != pin.generation) summaries.schedule(id)
+            }
+        } finally { finishFootPin(id, pin) }
+    }
+
     fun removeByPosition(pos: BlockPos) { mutateFoot(idFor(pos)) { it.removeAtPosition(pos) } }
     fun removeBySupport(pos: BlockPos): Int = mutateFoot(idFor(pos)) { it.removeBySupport(pos) }
     fun removeTraceById(id: UUID, pos: BlockPos): Boolean = mutateFoot(idFor(pos)) { it.removeTraceById(id) } != 0
@@ -542,11 +568,12 @@ class TraceStorageManager(
 
     fun weakenAround(pos: BlockPos, radius: Int, factor: Double) {
         requireErosionFactor(factor)
+        requireErosionRadius(radius)
         val min = pos.offset(-radius, 0, -radius)
         val max = pos.offset(radius, 0, radius)
         withPinnedTraceAuthorities(footShardIds(min, max).asIterable(), ::pinFoot, ::finishFootPin) { pins ->
             pins.forEach { pin ->
-                pin.state.updateWeakness(pos, factor)
+                pin.state.updateWeakness(pos, radius, factor)
                 if (pin.state.currentGeneration() != pin.generation) summaries.schedule(pin.id)
             }
         }
@@ -573,6 +600,15 @@ class TraceStorageManager(
     fun echoOwnerCount(owner: UUID): Int? =
         if (ready() != null || unavailable.isNotEmpty() || conflicts.isNotEmpty()) null else summaries.echoCount(owner)
 
+    fun regionalSurvivingStrength(position: BlockPos, minY: Int, maxY: Int): Float {
+        ready()?.let { throw TraceReadUnavailableException(it) }
+        val id = idFor(position)
+        unavailable[id]?.let { throw TraceReadUnavailableException(it) }
+        if (id in conflicts) throw TraceReadUnavailableException(ShardRead.Loading)
+        if (id !in discovered && id !in loaded) return 0f
+        return summaries.regionalStrength(id, loaded[id], minY, maxY) ?: throw TraceReadUnavailableException(ShardRead.Loading)
+    }
+
     fun serverSurvivingStrength(): Float? =
         if (ready() != null || unavailable.isNotEmpty() || conflicts.isNotEmpty()) null else summaries.serverStrength()
 
@@ -586,23 +622,23 @@ class TraceStorageManager(
     fun allSurvivingFootTraces(levelKey: String): List<FootTrace> {
         ready()?.let { throw TraceReadUnavailableException(it) }
         return discovered.candidates(loaded.keys).sortedWith(compareBy({ it.regionX }, { it.regionZ }))
-            .flatMap { materialized(it).footTracesSnapshot().filter { t -> t.levelKey == levelKey && t.surviving } }
+            .flatMap { readable(it)?.footTracesSnapshot().orEmpty().filter { t -> t.levelKey == levelKey && t.surviving } }
     }
     fun allAnnotations(): List<TraceAnnotation> {
         ready()?.let { throw TraceReadUnavailableException(it) }
         return discovered.candidates(loaded.keys).sortedWith(compareBy({ it.regionX }, { it.regionZ }))
-            .flatMap { materialized(it).annotationsSnapshot() }
+            .flatMap { readable(it)?.annotationsSnapshot().orEmpty() }
     }
     private fun resolveNoteAuthority(id: UUID): LocatedTraceNote? {
         ready()?.let { throw TraceReadUnavailableException(it) }
         val cached = annotationIds[id]
         val known = summaries.knownNoteShard(id)
-        resolveTraceNote(id, cached, annotationIds, ::materialized)?.let { return it }
-        if (known != cached) resolveTraceNote(id, known, annotationIds, ::materialized)?.let { return it }
+        resolveTraceNote(id, cached, annotationIds, ::readable)?.let { return it }
+        if (known != cached) resolveTraceNote(id, known, annotationIds, ::readable)?.let { return it }
         if (unavailable.isNotEmpty() || conflicts.isNotEmpty() || !summaries.ready())
             throw TraceReadUnavailableException(ShardRead.Loading)
         val complete = summaries.noteShard(id)?.takeIf { it != cached && it != known }
-        return resolveTraceNote(id, complete, annotationIds, ::materialized)
+        return resolveTraceNote(id, complete, annotationIds, ::readable)
     }
 
     fun annotationById(id: UUID): TraceAnnotation? = resolveNoteAuthority(id)?.note
@@ -613,14 +649,17 @@ class TraceStorageManager(
     fun getSeen(player: UUID, annotation: UUID): Int =
         resolveNoteAuthority(annotation)?.state?.seenRevision(player, annotation) ?: 0
 
-    fun setSeen(player: UUID, annotation: UUID, revision: Int) {
-        if (closed || paused || revision < 0) return
-        val id = resolveNoteAuthority(annotation)?.shard ?: return
-        val state = mayMutate(id) ?: return
-        if (state.annotationById(annotation) == null) return
+    fun setSeen(player: UUID, annotation: UUID, revision: Int): Boolean {
+        if (closed || revision < 0) return false
+        val located = resolveNoteAuthority(annotation) ?: return false
+        if (located.state.seenRevision(player, annotation) >= revision) return true
+        val id = located.shard
+        val state = mayMutate(id) ?: return false
+        if (state.annotationById(annotation) == null) return false
+        if (state.seenRevision(player, annotation) >= revision) return true
         val prior = io.previousDirty(id)
         if (!io.reserveDirty(id, estimatedBytes(state) + 69L, config.saveQueueMax.get(), MAX_PENDING_BYTES)) {
-            paused = true; return
+            paused = true; return false
         }
         val before = state.currentGeneration()
         synchronized(state) {
@@ -628,17 +667,18 @@ class TraceStorageManager(
             if (existing != null) {
                 if (revision > existing.highestRevision) {
                     state.seenStates.replace(SeenStateRecord(annotation, player, revision))
-                    state.invalidateGuidance(); state.markDirty()
+                    state.invalidateAnnotationViews(); state.markDirty()
                 }
             } else if (state.seenStates.size < 1_000_000 && estimatedBytes(state) + 69L <= 64L * 1024 * 1024) {
                 val added = SeenStateRecord(annotation, player, revision)
                 state.seenStates += added; state.indexSeen(added)
-                state.invalidateGuidance(); state.markDirty()
+                state.invalidateAnnotationViews(); state.markDirty()
             } else paused = true
         }
         if (state.currentGeneration() != before) summaries.nonAggregateChanged(id, before, state)
         if (state.dirty) io.reserveDirty(id, estimatedBytes(state), config.saveQueueMax.get(), MAX_PENDING_BYTES)
         else io.restoreDirty(id, prior)
+        return state.seenRevision(player, annotation) >= revision
     }
 
     /** Gate2 replaces sync command callers with this completion API. No sync ACK can claim durability. */
@@ -666,7 +706,9 @@ class TraceStorageManager(
             try {
                 com.goodcontent.footprintsanddeathechoes.domain.AnnotationComponents.validate(
                     replacement.text, replacement.icon, replacement.color, replacement.encodedEcho != null)
-                replacement.encodedEcho?.let { com.goodcontent.footprintsanddeathechoes.logic.AnnotationEchoValidation.decode(it) }
+                if (!replacement.sameEchoAs(prior)) {
+                    replacement.encodedEcho?.let { com.goodcontent.footprintsanddeathechoes.logic.AnnotationEchoValidation.decode(it) }
+                }
             } catch (_: IllegalArgumentException) { return NoteMutationResult.Rejected(NoteRejectReason.INVALID_INPUT) }
             val targetKey = replacement.createdByInternal to replacement.targetBlock
             val conflicting = try {
@@ -711,36 +753,55 @@ class TraceStorageManager(
             return NoteMutationResult.Rejected(NoteRejectReason.STORAGE_CAPACITY)
         }
         val publishRevision = state.archiveRevision() + 2L
-        val bytes = try {
-            val staged = state.snapshot().first
-            staged.applyPublishedAnnotation(id, replacement, requestId)
-            staged.setArchiveRevision(publishRevision)
-            TraceSerializer.encodeV4(staged, Geometry.shardToBounds(shardId.regionX, shardId.regionZ))
-        } catch (error: Exception) {
+        if (!io.chargeSnapshot(level.server.tickCount, estimate)) {
             io.releaseNote(reserved); undo()
-            return NoteMutationResult.Rejected(NoteRejectReason.INVALID_INPUT)
+            return NoteMutationResult.Rejected(NoteRejectReason.BUSY)
         }
-        if (bytes.size > 64 * 1024 * 1024 || !io.resize(reserved, bytes.size, MAX_PENDING_BYTES)) {
-            io.releaseNote(reserved); undo()
-            return NoteMutationResult.Rejected(NoteRejectReason.STORAGE_CAPACITY)
-        }
-        val archivePath = path(shardId)
-        val future = try { io.submit(Callable { TraceArchive.publish(archivePath, bytes, publishRevision) }) }
-        catch (error: Exception) {
-            io.releaseNote(bytes.size); undo(); paused = true
+        val snapshot = try { state.persistenceSnapshot() } catch (error: Exception) {
+            io.releaseNote(reserved); undo(); paused = true
+            log.error("Trace note snapshot failed: {}", shardId, error)
             return NoteMutationResult.Rejected(NoteRejectReason.STORAGE_UNAVAILABLE)
         }
-        notes[id] = PendingNote(id, shardId, requestId, replacement?.copy(), prior, expectedRevision,
-            bytes.size, bytes, future, publishRevision, originalDirty, completion)
+        val next = replacement?.copy()
+        val archivePath = path(shardId)
+        val bounds = Geometry.shardToBounds(shardId.regionX, shardId.regionZ)
+        val future = try {
+            io.submit(Callable {
+                val payload = try {
+                    val staged = snapshot.withNote(id, next, requestId, publishRevision)
+                    TraceSerializer.encodeV4(staged, bounds, reserved)
+                } catch (error: Exception) { return@Callable NoteWriteOutcome.NotPublished(error) }
+                publishNote(archivePath, payload, publishRevision)
+            })
+        } catch (error: Exception) {
+            io.releaseNote(reserved); undo(); paused = true
+            return NoteMutationResult.Rejected(NoteRejectReason.STORAGE_UNAVAILABLE)
+        }
+        notes[id] = PendingNote(id, shardId, requestId, next, prior, expectedRevision,
+            reserved, future, publishRevision, snapshot.generation, completion)
         io.stageExtra(shardId, maxOf(0L, projected - estimatedBytes(state)))
         return NoteMutationResult.Pending(requestId)
     }
+    private fun publishNote(path: Path, payload: ByteArray, revision: Long): NoteWriteOutcome.Attempted =
+        NoteWriteOutcome.Attempted(payload, try { TraceArchive.publish(path, payload, revision) }
+        catch (error: Exception) { log.warn("Trace note publication unconfirmed: {}", path, error); false })
+
     private fun completeNote(note: PendingNote) {
         if (!note.future.isDone) return
-        val successful = try { note.future.get() } catch (_: Exception) { false }
-        if (successful) {
-            resolveNote(note, NoteMutationResult.Committed(note.requestId, note.next, note.id, note.next?.revision ?: note.expectedRevision ?: 0))
-            return
+        when (val outcome = try { note.future.get() } catch (_: Exception) { null }) {
+            is NoteWriteOutcome.NotPublished -> {
+                log.error("Trace note could not be encoded before publication: {}", note.shard, outcome.error)
+                resolveNote(note, NoteMutationResult.Rejected(NoteRejectReason.INVALID_INPUT))
+                return
+            }
+            is NoteWriteOutcome.Attempted -> {
+                note.payload = outcome.payload
+                if (outcome.durable) {
+                    resolveNote(note, NoteMutationResult.Committed(note.requestId, note.next, note.id, note.next?.revision ?: note.expectedRevision ?: 0))
+                    return
+                }
+            }
+            null -> Unit // Unknown worker failure; never pretend publication did not occur.
         }
         if (note.retryAtTick == 0L) note.retryAtTick = ticks + 1L
         if (mayStartNoteRecovery(note.reconciliation != null, ticks, note.nextRecoveryTick)) {
@@ -790,8 +851,8 @@ class TraceStorageManager(
                     val archivePath = path(note.shard)
                     val payload = note.payload
                     val revision = note.publishedRevision
-                    try {
-                        note.future = io.submit(Callable { TraceArchive.publish(archivePath, payload, revision) })
+                    if (payload != null) try {
+                        note.future = io.submit(Callable { publishNote(archivePath, payload, revision) })
                         note.retryAtTick = ticks + 1L
                         return
                     } catch (_: java.util.concurrent.RejectedExecutionException) { /* unresolved; keep authority pinned */ }
@@ -812,15 +873,15 @@ class TraceStorageManager(
             discovered.published(note.shard)
             loaded[note.shard]?.let { state ->
                 val before = state.currentGeneration()
-                state.setArchiveRevision(maxOf(state.archiveRevision(), note.publishedRevision))
-                state.applyPublishedAnnotation(note.id, note.next, note.requestId)
+                state.applyCommittedAnnotation(note.id, note.next, note.requestId, note.capturedGeneration, note.publishedRevision)
                 summaries.noteChanged(note.shard, before, state, note.previous, note.next)
             }
             if (note.next != null) annotationIds[note.id] = note.shard else annotationIds.remove(note.id)
-        } else {
+        } else if (result is NoteMutationResult.Indeterminate) {
+            // Unexpected revision requires explicit recovery, never blind rewrite.
             paused = true
             conflicts.add(note.shard)
-        } // unexpected revision requires explicit recovery, never blind rewrite
+        }
         notes.remove(note.id)
         val live = loaded[note.shard]
         if (live?.dirty == true) {
@@ -830,30 +891,40 @@ class TraceStorageManager(
         io.releaseNote(note.size)
         note.completion(result)
     }
-    private fun flush(id: TraceShardId, state: TraceShardState) {
-        if (!shouldSubmitLatestSnapshot(state.dirty, id in writes, notes.values.any { it.shard == id }, id in conflicts)) return
-        val estimate = estimatedBytes(state)
-        if (estimate > 64L * 1024L * 1024L ||
-            !io.reserveWrite(estimate.toInt(), config.saveQueueMax.get(), MAX_PENDING_BYTES)) {
-            paused = true; return
+    private fun flushDirty() {
+        val staged = notes.values.mapTo(HashSet()) { it.shard }
+        for ((id, state) in loaded) {
+            if (!shouldSubmitLatestSnapshot(state.dirty, id in writes, id in staged, id in conflicts)) continue
+            val estimate = estimatedBytes(state)
+            if (estimate > SNAPSHOT_COPY_BYTES_PER_TICK) { paused = true; continue }
+            val reserved = estimate.toInt()
+            if (!io.reserve(reserved, config.saveQueueMax.get(), MAX_PENDING_BYTES)) {
+                paused = true
+                continue
+            }
+            if (!closed && !io.chargeSnapshot(level.server.tickCount, estimate)) {
+                io.release(reserved)
+                break // yield the next shard intact; dirty authority is still reserved
+            }
+            flush(id, state, reserved)
         }
-        val (snapshot, generation) = try { state.snapshot() } catch (error: Exception) {
-            io.release(estimate.toInt()); paused = true; log.error("Trace snapshot failed: {}", id, error); return
-        }
-        val revision = snapshot.archiveRevision()
-        val bytes = try { TraceSerializer.encodeV4(snapshot, Geometry.shardToBounds(id.regionX, id.regionZ)) }
-        catch (error: Exception) {
-            io.release(estimate.toInt()); paused = true; log.error("Trace shard cannot be encoded: {}", id, error); return
-        }
-        if (bytes.size > 64 * 1024 * 1024 || !io.resize(estimate.toInt(), bytes.size, MAX_PENDING_BYTES)) {
-            io.release(estimate.toInt()); paused = true; return
+    }
+    private fun flush(id: TraceShardId, state: TraceShardState, reserved: Int) {
+        val snapshot = try { state.persistenceSnapshot() } catch (error: Exception) {
+            io.release(reserved); paused = true; log.error("Trace snapshot failed: {}", id, error); return
         }
         val archivePath = path(id)
-        val future = try { io.submit(Callable { TraceArchive.publish(archivePath, bytes, revision) }) }
-        catch (error: Exception) {
-            io.release(bytes.size); paused = true; return
+        val bounds = Geometry.shardToBounds(id.regionX, id.regionZ)
+        val future = try {
+            io.submit(Callable {
+                // Encoding and publication consume only detached records, never live state or indexes.
+                val bytes = TraceSerializer.encodeV4(snapshot, bounds, reserved)
+                TraceArchive.publish(archivePath, bytes, snapshot.archiveRevision)
+            })
+        } catch (error: Exception) {
+            io.release(reserved); paused = true; return
         }
-        writes[id] = PendingWrite(revision, generation, bytes.size, future)
+        writes[id] = PendingWrite(snapshot.archiveRevision, snapshot.generation, reserved, future)
     }
     private fun completeWrites() {
         for ((id, pending) in writes.toList()) {
@@ -918,9 +989,9 @@ class TraceStorageManager(
                     io.release(READ_SLOT_BYTES)
                     when (result) {
                         is ShardRead.Present -> {
-                            unavailable.remove(id)
-                            // Do not overwrite dirty live authority with a recovered disk snapshot.
-                            if (id !in loaded) { loaded[id] = result.value; result.value.annotationsSnapshot().forEach { annotationIds[it.id] = id } }
+                            // Use the same capacity and bounded summary path as a first read. If
+                            // all entries are pinned, keep the retry frontier and never evict authority.
+                            if (admitPresentShard(loaded, id, result.value, ::makeRoom, summaries::acceptLoaded) != null) unavailable.remove(id)
                         }
                         ShardRead.Absent -> if (id !in discovered) unavailable.remove(id)
                         else -> Unit
@@ -929,16 +1000,17 @@ class TraceStorageManager(
             }
             notes.values.toList().forEach(::completeNote)
             // Resolve accepted dirty authority before reopening mutation admission.
-            loaded.forEach { (id, state) -> flush(id, state) }
+            flushDirty()
             if (failure == null && canReopenAdmission(conflicts.size, unavailable.size, failedWrites.size,
                     notes.size, writes.size, loaded.values.count { it.dirty }, io.backlog().first < config.saveQueueMax.get()))
                 paused = false
             return
         }
-        loaded.forEach { (id, state) -> flush(id, state) }
+        flushDirty()
     }
     internal fun outageFrontier(): StorageOutageFrontier = StorageOutageFrontier(
-        rejectedCaptures, rejectedAnnotations, unavailable.keys.toSet(),
+        rejectedCaptures, rejectedAnnotations, unavailable.keys + conflicts + failedWrites,
+        writeAdmissionPaused = paused,
     )
     fun omittedCaptures(): Long = omittedIncidental
     fun stopAdmission() { closed = true }

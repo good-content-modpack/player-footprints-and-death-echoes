@@ -1,6 +1,8 @@
 package com.goodcontent.footprintsanddeathechoes.client
 
 import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
+import com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto
+import com.mojang.blaze3d.vertex.PoseStack
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Camera
 import net.minecraft.client.Minecraft
@@ -18,9 +20,15 @@ import kotlin.math.sin
 import com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRenderer
 import net.minecraft.client.renderer.LevelRenderer
 
+internal inline fun withLabelPose(pose: PoseStack, draw: () -> Unit) {
+    pose.pushPose()
+    try { draw() } finally { pose.popPose() }
+}
+
 object TracesClientRenderer {
     internal const val MAX_RENDERED_FOOTPRINTS = 1_000_000_000
     private var visualStageObserved = false
+    private var visualBlockerLevel: net.minecraft.world.level.Level? = null
     private const val NOTE_RGB = 0xFFFFFF
     private const val LABEL_RGB = 0xFFFFFF
     private const val LABEL_OUTLINE_RGB = 0x000000
@@ -47,7 +55,9 @@ object TracesClientRenderer {
         val to: SurfaceSample,
         val startProgress: Float,
         val endProgress: Float,
-    )
+    ) {
+        val bounds: AABB = guidanceSegmentBounds(from.position, to.position, GUIDANCE_RADIUS)
+    }
     private data class GuidanceVertex(val position: Vec3, val rgb: Int, val alpha: Float)
     private var geometryLevel: net.minecraft.world.level.Level? = null
     private var geometryTerrainRevision = Long.MIN_VALUE
@@ -57,6 +67,22 @@ object TracesClientRenderer {
     private var cachedGuidancePosition: Vec3? = null
     private var cachedGuidanceSegments = linkedMapOf<SegmentKey, GuidanceSegment>()
 
+    internal fun releaseGeometry(level: net.minecraft.world.level.Level? = null) {
+        if (level == null || visualBlockerLevel === level) visualBlockerLevel = null
+        if (level != null && geometryLevel !== level) return
+        geometryLevel = null
+        geometryTerrainRevision = Long.MIN_VALUE
+        geometryTick = Long.MIN_VALUE
+        resetGeometryScratch()
+    }
+
+    private fun resetGeometryScratch() {
+        annotationQuads.clear()
+        cachedGuidanceRevision = Long.MIN_VALUE
+        cachedGuidancePosition = null
+        cachedGuidanceSegments.clear()
+    }
+
     private fun checkGeometryLevel(level: net.minecraft.world.level.Level) {
         val terrain = FootprintRenderCache.terrainRevision
         // A one-tick ceiling also catches loaded-block edits for which Forge emits no chunk event.
@@ -64,10 +90,7 @@ object TracesClientRenderer {
             geometryLevel = level
             geometryTerrainRevision = terrain
             geometryTick = level.gameTime
-            annotationQuads.clear()
-            cachedGuidanceRevision = Long.MIN_VALUE
-            cachedGuidancePosition = null
-            cachedGuidanceSegments.clear()
+            resetGeometryScratch()
         }
     }
 
@@ -101,12 +124,17 @@ object TracesClientRenderer {
         if (!visualStageObserved && java.lang.Boolean.getBoolean("traces.visualValidation")) {
             visualStageObserved = true
             TracesClientLog.LOGGER.info("Traces render-level stage observed")
+            val config = TracesConfig.client
+            TracesClientLog.LOGGER.info("TRACES_VISUAL_CLIENT_CONFIG diagnostics={} maxDistance={} labelDistance={} recency={}",
+                config.visualDiagnostics.get(), config.maxRenderDistance.get(), config.annotationLabelDistance.get(),
+                config.recencyWindowMinutes.get())
         }
         val mc = Minecraft.getInstance()
         val level = mc.level ?: return
         val player = mc.player ?: return
         TracesClientState.invalidateOtherDimension(level.dimension().location().toString())
         val camera = event.camera
+        val cameraPosition = camera.position
         val distance = TracesConfig.client.maxRenderDistance.get().toDouble() * 16.0
         val nowMillis = net.minecraft.Util.getMillis()
         val traceVisibility = TraceSightOverlayRenderer.visibility(nowMillis)
@@ -118,9 +146,13 @@ object TracesClientRenderer {
             level, TracesClientState::visibleTraces, TracesClientState.footprintPayloadRevision,
             TracesClientState::tracesForCell,
         )
-        val annotations = TracesClientState.visibleAnnotations()
-            .sortedBy { player.distanceToSqr(it.x + 0.5, it.y + 0.5, it.z + 0.5) }
-            .take(MAX_LABELS)
+        val labelDistance = TracesConfig.client.annotationLabelDistance.get().toDouble()
+        fun showsLabel(item: VisibleAnnotationDto) = annotationLabelInRange(cameraPosition, item.x, item.y, item.z, labelDistance)
+        val annotations = selectDrawableAnnotations(TracesClientState.visibleAnnotations(), MAX_LABELS,
+            { item -> (item.icon.isNotEmpty() || item.text.isNotEmpty() && showsLabel(item)) &&
+                visible(BlockPos(item.x, item.y, item.z), camera, event, distance) },
+            { item -> player.distanceToSqr(item.x + 0.5, item.y + 0.5, item.z + 0.5) },
+            { item -> annotationQuad(level, item) })
         val guidance = TracesClientState.visibleGuidance()
         val bloodPools = TracesClientState.visibleBloodPools()
         val deathEchoes = TracesClientState.visibleDeathEchoes()
@@ -131,7 +163,6 @@ object TracesClientRenderer {
         val pose = event.poseStack
         pose.pushPose()
         try {
-            pose.translate(-camera.position.x, -camera.position.y, -camera.position.z)
             val buffer = mc.renderBuffers().bufferSource()
             var drawable = 0
             var submitted = 0
@@ -141,7 +172,7 @@ object TracesClientRenderer {
                     !event.frustum.isVisible(AABB(center, center).inflate(1.5, 0.25, 1.5))
                 ) return@forEach
                 emitBloodPool(
-                    buffer.getBuffer(TracesRenderTypes.bloodPools), pose.last().pose(), level, pool, traceVisibility,
+                    buffer.getBuffer(TracesRenderTypes.bloodPools), pose.last().pose(), level, pool, cameraPosition, traceVisibility,
                 )
                 drawable++
                 submitted++
@@ -149,9 +180,11 @@ object TracesClientRenderer {
             buffer.endBatch(TracesRenderTypes.bloodPools)
             val guidanceSegments = guidanceSegments(level, guidance, player.position())
             val guidanceConsumer = buffer.getBuffer(TracesRenderTypes.guidance)
-            val animationSeconds = (level.gameTime + event.partialTick).toDouble() / 20.0
+            val animationSeconds = renderSeconds(level.gameTime, event.partialTick)
+            val guidanceSeconds = guidanceAnimationTime(animationSeconds, TracesConfig.client.guidancePulseSpeed.get())
             guidanceSegments.values.forEach { segment ->
-                emitGuidanceSegment(guidanceConsumer, pose.last().pose(), segment, animationSeconds, traceVisibility)
+                if (visibleGuidanceSegment(segment.bounds, cameraPosition, distance, event.frustum::isVisible))
+                    emitGuidanceSegment(guidanceConsumer, pose.last().pose(), segment, cameraPosition, guidanceSeconds, traceVisibility)
             }
             footprintData.cells.forEach cellLoop@{ cell ->
                 val cellDistance = distance + FootprintRenderCache.CELL_SIZE_BLOCKS
@@ -161,7 +194,7 @@ object TracesClientRenderer {
                 cell.footprints.forEach footprintLoop@{ cached ->
                     if (camera.position.distanceToSqr(cached.bounds.center) > distance * distance) return@footprintLoop
                     emitQuad(
-                        buffer.getBuffer(TracesRenderTypes.trace(cached.mark.trace.kind)), pose.last().pose(), cached.quad,
+                        buffer.getBuffer(TracesRenderTypes.trace(cached.mark.trace.kind)), pose.last().pose(), cached.quad, cameraPosition,
                         TraceSightOverlayModel.scaledAlpha(cached.mark.alpha, traceVisibility), cached.mark.color, FULL_BRIGHT,
                     )
                     drawable++
@@ -180,23 +213,20 @@ object TracesClientRenderer {
                     val support = feet.below()
                     val state = level.getBlockState(support)
                     if (!state.fluidState.isEmpty || !state.isFaceSturdy(level, support, net.minecraft.core.Direction.UP)) continue
-                    for (quad in mark.quads) emitQuad(consumer, pose.last().pose(), quad, alpha, mark.color, FULL_BRIGHT)
+                    for (quad in mark.quads) emitQuad(consumer, pose.last().pose(), quad, cameraPosition, alpha, mark.color, FULL_BRIGHT)
                 }
                 buffer.endBatch(TracesRenderTypes.footprints)
             }
-            annotations.forEach { annotation ->
-                val pos = BlockPos(annotation.x, annotation.y, annotation.z)
-                if (!visible(pos, camera, event, distance)) return@forEach
-                val quad = annotationQuad(level, annotation) ?: return@forEach
+            annotations.forEach { (annotation, quad) ->
                 drawable++
                 if (annotation.icon.isNotEmpty()) emitQuad(
-                    buffer.getBuffer(TracesRenderTypes.note(annotation.icon)), pose.last().pose(), quad,
+                    buffer.getBuffer(TracesRenderTypes.note(annotation.icon)), pose.last().pose(), quad, cameraPosition,
                     traceVisibility, annotation.color,
                 )
                 val center = quad.vertices.fold(Vec3.ZERO) { sum, vertex -> sum.add(vertex.position) }
                     .scale(1.0 / quad.vertices.size)
                     .add(0.0, LABEL_HEIGHT, 0.0)
-                emitLabel(mc, buffer, pose, camera, center, annotation.text, traceVisibility)
+                if (showsLabel(annotation)) emitLabel(mc, buffer, pose, camera, center, annotation.text, traceVisibility)
                 if (!annotation.seen && player.distanceToSqr(
                         annotation.x + 0.5,
                         annotation.y + 0.5,
@@ -215,13 +245,13 @@ object TracesClientRenderer {
                     !event.frustum.isVisible(AABB(center, center).inflate(4.0))
                 ) return@forEach
                 val cycle = echo.clip.durationSeconds + DEATH_ECHO_PAUSE_SECONDS
-                val elapsedTicks = (level.gameTime - echo.dto.createdAt).coerceAtLeast(0L) + event.partialTick
-                val phaseSeconds = ((elapsedTicks / 20.0) % cycle).toFloat()
+                val elapsedSeconds = renderSeconds((level.gameTime - echo.dto.createdAt).coerceAtLeast(0L), event.partialTick)
+                val phaseSeconds = (elapsedSeconds % cycle).toFloat()
                 val playback = phaseSeconds.coerceAtMost(echo.clip.durationSeconds)
                 val fade = deathEchoFade(phaseSeconds, echo.clip.durationSeconds)
                 if (fade > 0f) {
                     DeathEchoRenderer.render(
-                        echo.clip, center, playback, elapsedTicks / 20.0,
+                        echo.clip, renderRelative(center, cameraPosition), playback, elapsedSeconds,
                         pose, buffer, fade * traceVisibility,
                     )
                     drawable++
@@ -232,15 +262,32 @@ object TracesClientRenderer {
                 val surface = SurfaceAnchorResolver.sample(level, echo.dto.x + 0.5, echo.dto.y + 1.0, echo.dto.z + 0.5) ?: return@forEach
                 val elapsed = ((nowMillis - echo.startedAt).coerceAtLeast(0L) / 1000.0).toFloat()
                 if (elapsed <= echo.clip.durationSeconds) {
-                    DeathEchoRenderer.render(
-                        echo.clip, surface.position, elapsed, level.gameTime / 20.0,
+                    val edges = DeathEchoRenderer.render(
+                        echo.clip, renderRelative(surface.position, cameraPosition), elapsed, animationSeconds,
                         pose, buffer, traceVisibility,
                     )
+                    if (edges > 0 && java.lang.Boolean.getBoolean("traces.visualValidation"))
+                        TracesClientLog.LOGGER.info("TRACES_VISUAL_NOTE_ECHO annotation={} revision={} noteEchoes={} edges={}",
+                            echo.dto.id, echo.dto.echoRevision, noteEchoes.size, edges)
                     drawable++; submitted++
                 }
             }
             DeathEchoRenderer.endBatch(buffer)
             buffer.endBatch()
+            if (java.lang.Boolean.getBoolean("traces.visualValidation") && System.getProperty("traces.visualFixtureRun") != null &&
+                visualBlockerLevel !== level && submitted > 0) {
+                val blocker = BlockPos(0, 102, 1)
+                if (level.hasChunkAt(blocker) && level.getBlockState(blocker).`is`(net.minecraft.world.level.block.Blocks.STONE) &&
+                    event.frustum.isVisible(AABB(blocker))) {
+                    val hit = level.clip(net.minecraft.world.level.ClipContext(cameraPosition, Vec3.atCenterOf(blocker),
+                        net.minecraft.world.level.ClipContext.Block.COLLIDER, net.minecraft.world.level.ClipContext.Fluid.NONE, player))
+                    if (hit.type == net.minecraft.world.phys.HitResult.Type.BLOCK && hit.blockPos.z == 1 &&
+                        hit.blockPos.x in -1..1 && hit.blockPos.y in 101..103) {
+                        visualBlockerLevel = level
+                        TracesClientLog.LOGGER.info("TRACES_VISUAL_CLIENT_BLOCKER x=-1..1 y=101..103 z=1 visible=true")
+                    }
+                }
+            }
             if (TracesConfig.client.visualDiagnostics.get()) {
                 TracesClientLog.LOGGER.info(
                     "TRACES_MVP_RENDER accepted={} drawable={} submitted={} footprints={} notes={} noteEchoes={} guidanceSegments={}",
@@ -258,6 +305,7 @@ object TracesClientRenderer {
         matrix: org.joml.Matrix4f,
         level: net.minecraft.world.level.Level,
         pool: com.goodcontent.footprintsanddeathechoes.dto.VisibleBloodPoolDto,
+        camera: Vec3,
         alphaScale: Float,
     ) {
         val hash = pool.id.hashCode()
@@ -275,7 +323,8 @@ object TracesClientRenderer {
         val uv = listOf(0f to 0f, 1f to 0f, 1f to 1f, 0f to 1f)
         val light = LevelRenderer.getLightColor(level, BlockPos.containing(center))
         positions.zip(uv).forEach { (position, texture) ->
-            consumer.vertex(matrix, position.x.toFloat(), position.y.toFloat(), position.z.toFloat())
+            val relative = renderRelative(position, camera)
+            consumer.vertex(matrix, relative.x.toFloat(), relative.y.toFloat(), relative.z.toFloat())
                 .color(255, 255, 255, TraceSightOverlayModel.alphaByte(235f / 255f, alphaScale))
                 .uv(texture.first, texture.second)
                 .overlayCoords(OverlayTexture.NO_OVERLAY)
@@ -297,12 +346,14 @@ object TracesClientRenderer {
         consumer: com.mojang.blaze3d.vertex.VertexConsumer,
         matrix: org.joml.Matrix4f,
         quad: SurfaceQuad,
+        camera: Vec3,
         alpha: Float,
         rgb: Int,
         packedLightOverride: Int? = null,
     ) {
         quad.vertices.forEach { vertex ->
-            consumer.vertex(matrix, vertex.position.x.toFloat(), vertex.position.y.toFloat(), vertex.position.z.toFloat())
+            val relative = renderRelative(vertex.position, camera)
+            consumer.vertex(matrix, relative.x.toFloat(), relative.y.toFloat(), relative.z.toFloat())
                 .color((rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255, (alpha.coerceIn(0f, 1f) * 255).toInt())
                 .uv(vertex.u, vertex.v)
                 .overlayCoords(OverlayTexture.NO_OVERLAY)
@@ -323,18 +374,17 @@ object TracesClientRenderer {
     ): Boolean {
         val label = text.trim().take(32)
         if (label.isEmpty()) return false
-        pose.pushPose()
-        pose.translate(position.x, position.y, position.z)
-        pose.mulPose(camera.rotation())
-        pose.scale(-LABEL_SCALE, -LABEL_SCALE, LABEL_SCALE)
-        val component = Component.literal(label).withStyle(ChatFormatting.BOLD)
-        mc.font.drawInBatch8xOutline(
-            component.visualOrderText, -mc.font.width(component) / 2f, 0f,
-            TraceSightOverlayModel.argb(LABEL_RGB, 1f, alphaScale),
-            TraceSightOverlayModel.argb(LABEL_OUTLINE_RGB, 1f, alphaScale),
-            pose.last().pose(), buffer, 0x00F000F0,
-        )
-        pose.popPose()
+        val foreground = TraceSightOverlayModel.fontArgb(LABEL_RGB, 1f, alphaScale) ?: return false
+        val outline = TraceSightOverlayModel.fontArgb(LABEL_OUTLINE_RGB, 1f, alphaScale) ?: return false
+        withLabelPose(pose) {
+            val relative = renderRelative(position, camera.position)
+            pose.translate(relative.x, relative.y, relative.z)
+            pose.mulPose(camera.rotation())
+            pose.scale(-LABEL_SCALE, -LABEL_SCALE, LABEL_SCALE)
+            val component = Component.literal(label).withStyle(ChatFormatting.BOLD)
+            mc.font.drawInBatch8xOutline(component.visualOrderText, -mc.font.width(component) / 2f, 0f,
+                foreground, outline, pose.last().pose(), buffer, 0x00F000F0)
+        }
         return true
     }
 
@@ -382,10 +432,13 @@ object TracesClientRenderer {
         consumer: com.mojang.blaze3d.vertex.VertexConsumer,
         matrix: org.joml.Matrix4f,
         segment: GuidanceSegment,
+        camera: Vec3,
         animationSeconds: Double,
         alphaScale: Float,
     ) {
-        val direction = segment.to.position.subtract(segment.from.position)
+        val from = renderRelative(segment.from.position, camera)
+        val to = renderRelative(segment.to.position, camera)
+        val direction = to.subtract(from)
         if (!direction.lengthSqr().isFinite() || direction.lengthSqr() < 1.0e-8) return
         val forward = direction.normalize()
         val rightSeed = forward.cross(Vec3(0.0, 1.0, 0.0))
@@ -407,10 +460,10 @@ object TracesClientRenderer {
                 consumer,
                 matrix,
                 listOf(
-                    GuidanceVertex(segment.from.position.add(ring[side]), fromColor, fromAlpha),
-                    GuidanceVertex(segment.from.position.add(ring[side + 1]), fromColor, fromAlpha),
-                    GuidanceVertex(segment.to.position.add(ring[side + 1]), toColor, toAlpha),
-                    GuidanceVertex(segment.to.position.add(ring[side]), toColor, toAlpha),
+                    GuidanceVertex(from.add(ring[side]), fromColor, fromAlpha),
+                    GuidanceVertex(from.add(ring[side + 1]), fromColor, fromAlpha),
+                    GuidanceVertex(to.add(ring[side + 1]), toColor, toAlpha),
+                    GuidanceVertex(to.add(ring[side]), toColor, toAlpha),
                 ),
                 normalA.add(normalB).normalize(),
             )
@@ -452,11 +505,12 @@ object TracesClientRenderer {
         GUIDANCE_BASE_ALPHA + (GUIDANCE_PULSE_ALPHA - GUIDANCE_BASE_ALPHA) * guidancePulse(progress, animationSeconds)
 
     internal fun guidancePulse(progress: Float, animationSeconds: Double): Float {
-        val movingPhase = animationSeconds.toFloat() * GUIDANCE_PULSE_SPEED
-        val rawPhase = (progress.coerceIn(0f, 1f) - movingPhase) % GUIDANCE_PULSE_SPACING
-        val phase = if (rawPhase < 0f) rawPhase + GUIDANCE_PULSE_SPACING else rawPhase
-        val distance = minOf(phase, GUIDANCE_PULSE_SPACING - phase)
-        return (1f - (distance / GUIDANCE_PULSE_HALF_WIDTH).coerceIn(0f, 1f)).toDouble().pow(3.0).toFloat()
+        val spacing = GUIDANCE_PULSE_SPACING.toDouble()
+        val movingPhase = (animationSeconds * GUIDANCE_PULSE_SPEED) % spacing
+        val rawPhase = (progress.coerceIn(0f, 1f) - movingPhase) % spacing
+        val phase = if (rawPhase < 0.0) rawPhase + spacing else rawPhase
+        val distance = minOf(phase, spacing - phase)
+        return (1.0 - (distance / GUIDANCE_PULSE_HALF_WIDTH).coerceIn(0.0, 1.0)).pow(3.0).toFloat()
     }
 
     private const val FULL_BRIGHT = 0x00F000F0

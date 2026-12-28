@@ -3,12 +3,10 @@ package com.goodcontent.footprintsanddeathechoes.storage
 import com.goodcontent.footprintsanddeathechoes.util.TraceShardId
 
 class TraceShardLruCache(maxEntries: Int) {
+    init { require(maxEntries > 0) { "trace shard cache capacity must be positive" } }
+
     private val capacity = maxEntries
-    private val delegate = object : LinkedHashMap<TraceShardId, TraceShardState>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TraceShardId, TraceShardState>?): Boolean {
-            return size > maxEntries
-        }
-    }
+    private val delegate = LinkedHashMap<TraceShardId, TraceShardState>(16, 0.75f, true)
 
     @Synchronized
     fun get(id: TraceShardId): TraceShardState? = delegate[id]

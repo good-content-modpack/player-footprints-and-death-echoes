@@ -21,12 +21,17 @@ import org.joml.Matrix4f
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sin
 
-internal fun echoWorldVertex(local: Vec3, root: EchoRoot, anchor: Vec3): Vec3 {
+internal fun echoWorldVertex(local: Vec3, root: EchoRoot, anchor: Vec3, boneFacing: Boolean = false): Vec3 {
     val yaw = root.bodyYaw.toDouble()
-    val rotatedX = local.x * cos(yaw) - local.z * sin(yaw)
-    val rotatedZ = local.x * sin(yaw) + local.z * cos(yaw)
+    // Bone captures retain local model transforms, not vanilla's 180° facing correction.
+    // Already rendered geometry includes it. Never rotate the recorded root trajectory here.
+    val modelX = if (boneFacing) -local.x else local.x
+    val modelZ = if (boneFacing) -local.z else local.z
+    val rotatedX = modelX * cos(yaw) - modelZ * sin(yaw)
+    val rotatedZ = modelX * sin(yaw) + modelZ * cos(yaw)
     return anchor.add(root.x + rotatedX, root.y + local.y, root.z + rotatedZ)
 }
 
@@ -37,7 +42,7 @@ object DeathEchoRenderer {
 
     fun render(
         clip: EchoClip,
-        anchor: Vec3,
+        relativeAnchor: Vec3,
         playbackSeconds: Float,
         animationSeconds: Double,
         pose: PoseStack,
@@ -54,8 +59,9 @@ object DeathEchoRenderer {
         var submitted = 0
         geometry.topology.asList().chunked(2).forEachIndexed { edgeIndex, edge ->
             if (edge.size != 2) return@forEachIndexed
-            val first = transformedVertex(geometry.vertices, edge[0], frame.root, anchor)
-            val second = transformedVertex(geometry.vertices, edge[1], frame.root, anchor)
+            val bones = clip.encoding == EchoEncoding.BONE
+            val first = transformedVertex(geometry.vertices, edge[0], frame.root, relativeAnchor, bones)
+            val second = transformedVertex(geometry.vertices, edge[1], frame.root, relativeAnchor, bones)
             if (first.distanceToSqr(second) < 1.0e-8) return@forEachIndexed
             val key = EdgeKey.of(first, second)
             if (!unique.add(key)) return@forEachIndexed
@@ -116,12 +122,13 @@ object DeathEchoRenderer {
         part.skipDraw = false
     }
 
-    private fun transformedVertex(vertices: FloatArray, index: Int, root: EchoRoot, anchor: Vec3): Vec3 {
+    private fun transformedVertex(vertices: FloatArray, index: Int, root: EchoRoot, anchor: Vec3, bones: Boolean): Vec3 {
         val offset = index * 3
         return echoWorldVertex(
             Vec3(vertices[offset].toDouble(), vertices[offset + 1].toDouble(), vertices[offset + 2].toDouble()),
             root,
             anchor,
+            bones,
         )
     }
 
@@ -203,19 +210,19 @@ object DeathEchoRenderer {
         return (normalized * normalized * normalized).toFloat()
     }
 
-    private data class PointKey(val x: Int, val y: Int, val z: Int) : Comparable<PointKey> {
+    internal data class PointKey(val x: Long, val y: Long, val z: Long) : Comparable<PointKey> {
         override fun compareTo(other: PointKey): Int = compareValuesBy(this, other, PointKey::x, PointKey::y, PointKey::z)
 
         companion object {
             fun of(point: Vec3): PointKey = PointKey(
-                (point.x * 4096.0).roundToInt(),
-                (point.y * 4096.0).roundToInt(),
-                (point.z * 4096.0).roundToInt(),
+                (point.x * 4096.0).roundToLong(),
+                (point.y * 4096.0).roundToLong(),
+                (point.z * 4096.0).roundToLong(),
             )
         }
     }
 
-    private data class EdgeKey(val first: PointKey, val second: PointKey) {
+    internal data class EdgeKey(val first: PointKey, val second: PointKey) {
         companion object {
             fun of(first: Vec3, second: Vec3): EdgeKey {
                 val a = PointKey.of(first)

@@ -39,4 +39,10 @@ object TraceSightOverlayModel {
 
     fun argb(rgb: Int, maxAlpha: Float, visibility: Float): Int =
         (alphaByte(maxAlpha, visibility) shl 24) or (rgb and 0xFFFFFF)
+
+    fun fontArgb(rgb: Int, maxAlpha: Float, visibility: Float): Int? {
+        if (!maxAlpha.isFinite() || !visibility.isFinite()) return null
+        val color = argb(rgb, maxAlpha, visibility)
+        return color.takeIf { it ushr 24 >= 4 } // Vanilla Font interprets alpha 0..3 as opaque.
+    }
 }

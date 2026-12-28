@@ -61,6 +61,8 @@ internal class TraceStreamBudget(private var limits: TraceStreamLimits = TraceSt
         }
         current.records++; serverRecords++; examinedRecords++; return true
     }
+    fun packetFits(size: Int): Boolean = size >= 0 && size <= minOf(limits.bytesPerPlayerWindow, limits.bytesServerTick)
+
     fun canEncode(player: UUID, size: Int): Boolean {
         require(size >= 0)
         val current = window(player)
@@ -69,10 +71,10 @@ internal class TraceStreamBudget(private var limits: TraceStreamLimits = TraceSt
         }
         current.bytes += size; serverBytes += size; encodedBytes += size.toLong(); return true
     }
-    fun reservePinned(player: UUID, size: Long): Boolean {
-        require(size > 0)
+    fun reservePinned(player: UUID, size: Long, headroom: Long = 0L): Boolean {
+        require(size > 0 && headroom >= 0)
         val current = window(player)
-        if (size > limits.pinnedPerPlayer - current.pinned || size > limits.pinnedServer - serverPinned) {
+        if (size > limits.pinnedPerPlayer - current.pinned - headroom || size > limits.pinnedServer - serverPinned - headroom) {
             saturatedPinned++; return false
         }
         current.pinned += size; serverPinned += size; return true

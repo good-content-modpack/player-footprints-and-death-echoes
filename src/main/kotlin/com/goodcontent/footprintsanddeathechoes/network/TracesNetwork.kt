@@ -2,7 +2,6 @@ package com.goodcontent.footprintsanddeathechoes.network
 
 import com.goodcontent.footprintsanddeathechoes.TracesMod
 import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
-import com.goodcontent.footprintsanddeathechoes.domain.GLOBAL_TEAM
 import net.minecraft.resources.ResourceLocation
 import net.minecraftforge.network.NetworkDirection
 import net.minecraftforge.network.NetworkEvent
@@ -34,7 +33,7 @@ internal fun nextTraceTileWireRevision(lastSent: Long?, previousStorageRevision:
 
 object TracesNetwork {
     private val logger = LogUtils.getLogger()
-    internal const val PROTOCOL = "footprints_and_death_echoes_v13"
+    internal const val PROTOCOL = "footprints_and_death_echoes_v14"
     private val streamer by lazy {
         TraceServerStream(
             send = { player, packet -> channel.send(PacketDistributor.PLAYER.with { player }, packet) },
@@ -66,6 +65,10 @@ object TracesNetwork {
         channel.registerMessage(12, TraceTileEvictPacket::class.java, TraceTileEvictPacket::encode, TraceTileEvictPacket.Companion::decode, ::onTraceTileEvict, toClient)
         channel.registerMessage(13, TraceTileUnavailablePacket::class.java, TraceTileUnavailablePacket::encode,
             TraceTileUnavailablePacket.Companion::decode, ::onTraceTileUnavailable, toClient)
+        channel.registerMessage(14, TraceSubscriptionStartPacket::class.java, TraceSubscriptionStartPacket::encode,
+            TraceSubscriptionStartPacket.Companion::decode, ::onSubscriptionStart, toClient)
+        channel.registerMessage(15, DeathEchoClipPacket::class.java, DeathEchoClipPacket::encode,
+            DeathEchoClipPacket.Companion::decode, ::onDeathEchoClip, toClient)
     }
 
     private fun onRequest(msg: TraceQueryRequestPacket, ctx: Supplier<NetworkEvent.Context>) {
@@ -105,7 +108,7 @@ object TracesNetwork {
                     dx * dx + dz * dz
                 }
                 .take(TracesConfig.common.maxPayloadDeathEchoes.get())
-                .map { com.goodcontent.footprintsanddeathechoes.dto.VisibleDeathEchoDto(it.id.toString(), it.ownerName, it.x, it.y, it.z, it.createdAt, it.encodedClip) }
+                .map { com.goodcontent.footprintsanddeathechoes.dto.VisibleDeathEchoDto(it.id.toString(), it.ownerName, it.x, it.y, it.z, it.createdAt, EMPTY_CLIP) }
             val dimension = level.dimension().location().toString()
             val response = TraceQueryResponsePacket(
                 traces = emptyList(),
@@ -128,6 +131,19 @@ object TracesNetwork {
                 )
             }
             channel.send(PacketDistributor.PLAYER.with { sender }, response)
+            subscription.deathEchoes.advertise(deathEchoes.map { DeathEchoKey(it.id, it.createdAt) })
+            subscription.noteEchoes.advertise(visibleAnnotations.filter { it.hasEcho }.map { NoteEchoKey(it.id, it.echoRevision) })
+    }
+
+    private val EMPTY_CLIP = ByteArray(0)
+
+    private fun onDeathEchoClip(msg: DeathEchoClipPacket, ctx: Supplier<NetworkEvent.Context>) {
+        val context = ctx.get()
+        context.enqueueWork { DistExecutor.unsafeRunWhenOn(Dist.CLIENT) { Runnable {
+            if (net.minecraft.client.Minecraft.getInstance().level?.dimension()?.location()?.toString() == msg.dimension)
+                com.goodcontent.footprintsanddeathechoes.client.TracesClientState.acceptDeathEchoClip(msg)
+        } } }
+        context.packetHandled = true
     }
 
     private fun onResponse(msg: TraceQueryResponsePacket, ctx: Supplier<NetworkEvent.Context>) {
@@ -138,6 +154,18 @@ object TracesNetwork {
                 Runnable { com.goodcontent.footprintsanddeathechoes.client.TracesClientNetworkHandler.accept(msg) }
             }
         }
+        context.packetHandled = true
+    }
+
+    private fun onSubscriptionStart(msg: TraceSubscriptionStartPacket, ctx: Supplier<NetworkEvent.Context>) {
+        val context = ctx.get()
+        context.enqueueWork { DistExecutor.unsafeRunWhenOn(Dist.CLIENT) { Runnable {
+            val client = net.minecraft.client.Minecraft.getInstance()
+            if (client.level?.dimension()?.location()?.toString() == msg.dimension)
+                com.goodcontent.footprintsanddeathechoes.client.TracesClientState.beginTraceSubscription(
+                    msg.generation, msg.dimension, msg.loginGameTime, metadataConfirmed = false,
+                )
+        } } }
         context.packetHandled = true
     }
 
@@ -302,24 +330,7 @@ object TracesNetwork {
 
     private fun onAnnotationEchoRequest(msg: AnnotationEchoRequestPacket, ctx: Supplier<NetworkEvent.Context>) {
         val context = ctx.get(); val sender = context.sender ?: return
-        context.enqueueWork {
-            val level = sender.serverLevel()
-            val subscription = streamer.subscription(sender.uuid)
-            if (subscription == null || subscription.connection !== sender || subscription.generation != msg.generation ||
-                subscription.dimension != msg.dimension || level.dimension().location().toString() != msg.dimension) return@enqueueWork
-            val id = runCatching { UUID.fromString(msg.annotationId) }.getOrNull()
-            val read = runCatching { id?.let { TracesMod.getRuntime(sender.server).storage(level).annotationById(it) } }
-            val note = read.getOrNull()?.takeIf { it.revision == msg.echoRevision && it.team == GLOBAL_TEAM &&
-                sender.distanceToSqr(it.position.x + 0.5, it.position.y + 0.5, it.position.z + 0.5) <= 1024.0 * 1024.0 }
-            val clip = note?.encodedEcho
-            channel.send(PacketDistributor.PLAYER.with { sender }, AnnotationEchoResponsePacket(
-                msg.annotationId, msg.echoRevision, clip, msg.generation, msg.dimension,
-                retryable = read.exceptionOrNull() is com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException,
-            ))
-            if (java.lang.Boolean.getBoolean("traces.visualValidation")) {
-                logger.debug("Annotation echo response: annotation={}, revision={}, bytes={}", msg.annotationId, msg.echoRevision, clip?.size ?: 0)
-            }
-        }
+        context.enqueueWork { streamer.requestNoteEcho(sender, msg) }
         context.packetHandled = true
     }
 
@@ -346,9 +357,7 @@ object TracesNetwork {
     fun onServerStopping() = streamer.clear()
 
     fun acknowledgeAnnotations(generation: Long, dimension: String, annotations: List<com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto>) {
-        if (annotations.isNotEmpty() && generation > 0 && dimension.isNotBlank()) {
-            channel.sendToServer(TraceAnnotationsSeenPacket(generation, dimension, annotations.take(256).map { SeenAnnotation(it.id, it.revision) }))
-        }
+        annotationAckBatches(generation, dimension, annotations).forEach(channel::sendToServer)
     }
 
     fun createAnnotation(packet: AnnotationCreatePacket) = channel.sendToServer(packet)

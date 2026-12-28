@@ -53,6 +53,8 @@ class CampaignTracesTest {
         assertEquals(0L, CampaignTraces.visible(saved, dimension, path[1], 16)!!.createdAt)
         saved.putInt("time", 0)
         assertNull(CampaignTraces.visible(saved, dimension, path[1], 16))
+        saved.remove("time")
+        assertNull(CampaignTraces.visible(saved, dimension, path[1], 16))
     }
 
     @Test fun `chevrons turn with path and endpoint bars remain distinct`() {

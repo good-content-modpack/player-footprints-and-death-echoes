@@ -7,17 +7,22 @@ import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.level.block.state.BlockState
+import org.slf4j.LoggerFactory
 
 /** Round-robin loaded-chunk maintenance. Neither the archive cache nor a world scan is a chunk registry. */
 class ErosionService(
     private val storage: TraceStorageManager,
     private val config: TracesConfig.Common,
 ) {
-    private data class Cursor(var ordinal: Long, var authority: TraceShardState, val rainPass: Boolean)
-    private val loadedChunks = java.util.TreeSet<Long>(compareBy<Long>({ BlockPos.getX(it) }, { BlockPos.getZ(it) }))
-    private var lastChunk: Long? = null
+    private data class Cursor(var ordinal: Long, val authority: java.lang.ref.WeakReference<TraceShardState>, val rainPass: Boolean)
+    private val loadedChunks = LoadedErosionSweep(compareBy<Long>({ BlockPos.getX(it) }, { BlockPos.getZ(it) }))
     private val cursors = mutableMapOf<Long, Cursor>()
     private val nextRainTick = mutableMapOf<Long, Long>()
+    private class FluidEvent(val position: BlockPos, val expected: BlockState, var confirmed: Boolean = false)
+    private val fluidEvents = PendingFluidWash<FluidEvent>(256)
+    private var skippedFluidEvents = 0L
+    private var nextFluidWarning = 0L
 
     fun onChunkLoaded(x: Int, z: Int) {
         val key = BlockPos.asLong(x, 0, z)
@@ -33,34 +38,50 @@ class ErosionService(
     }
 
     fun tick(level: ServerLevel, tick: Int, budget: Int = MAX_RECORDS_PER_TICK): Int {
-        var visited = 0
-        var chunks = 0
-        while (visited < budget && chunks < MAX_CHUNKS_PER_TICK && loadedChunks.isNotEmpty()) {
-            val key = lastChunk?.let(loadedChunks::higher) ?: loadedChunks.first()
-            lastChunk = key
+        val now = level.gameTime
+        val fluid = fluidEvents.tick(now, minOf(8, budget), 600L) process@{ at, event ->
+            if (!event.confirmed) {
+                val pos = event.position
+                val chunk = level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4)
+                if (now - at > 2) {
+                    skippedFluidEvents++
+                    return@process PendingFluidWash.Result.COMPLETE
+                }
+                if (chunk == null) return@process PendingFluidWash.Result.UNAVAILABLE
+                if (chunk.getBlockState(pos) != event.expected) return@process PendingFluidWash.Result.COMPLETE
+                event.confirmed = true
+            }
+            if (storage.washBefore(event.position, at)) PendingFluidWash.Result.COMPLETE else PendingFluidWash.Result.UNAVAILABLE
+        }
+        skippedFluidEvents += fluid.expired
+        if (skippedFluidEvents != 0L && now >= nextFluidWarning) {
+            LOG.warn("Footprint fluid cleanup skipped {} event(s) due to archive unavailability or queue limit", skippedFluidEvents)
+            skippedFluidEvents = 0
+            nextFluidWarning = now + 200L
+        }
+        val visited = loadedChunks.run(budget - fluid.attempts, MAX_CHUNKS_PER_TICK) { key, allowance ->
+            var records = 0
             val chunkX = BlockPos.getX(key)
             val chunkZ = BlockPos.getZ(key)
-            if (level.chunkSource.getChunkNow(chunkX, chunkZ) == null) {
+            val chunk = level.chunkSource.getChunkNow(chunkX, chunkZ)
+            if (chunk == null) {
                 onChunkUnloaded(chunkX, chunkZ)
-                continue
+                return@run 0
             }
-            chunks++
-            visited++ // Charge an inspected chunk even if its archive is absent or not ready.
             when (val read = storage.maintenanceTile(chunkX, chunkZ)) {
                 is ShardRead.Present -> {
                     var cursor = cursors[key]
-                    if (cursor == null || cursor.authority !== read.value) {
+                    if (cursor == null || !canResumeErosion(cursor.authority, read.value)) {
                         val reloaded = cursor != null
                         // An evicted/reloaded authority has a new ordinal index. Never replay a
                         // partially eroded rain pass on unknown bytes; resume next interval.
                         val rain = cursor == null && tick.toLong() >= (nextRainTick[key] ?: tick.toLong() + RAIN_INTERVAL) &&
                             level.getRainLevel(0.0f) > 0f
-                        cursor = Cursor(0L, read.value, rain)
+                        cursor = Cursor(0L, java.lang.ref.WeakReference(read.value), rain)
                         cursors[key] = cursor
                         if (key !in nextRainTick || reloaded) nextRainTick[key] = tick.toLong() + RAIN_INTERVAL
                     }
-                    var slice = 0
-                    while (visited < budget && slice < RECORDS_PER_CHUNK_SLICE) {
+                    while (records < allowance && records < RECORDS_PER_CHUNK_SLICE) {
                         val next = read.value.nextTraceInTile(chunkX, chunkZ, cursor.ordinal)
                         if (next == null) {
                             cursors.remove(key)
@@ -69,8 +90,13 @@ class ErosionService(
                         }
                         cursor.ordinal = next.first
                         val trace = next.second
-                        visited++
-                        slice++
+                        records++
+                        val fluidPos = trace.blockPos
+                        val cover = chunk.getFluidState(fluidPos)
+                        if (!cover.isEmpty && trace.y < fluidPos.y + cover.getHeight(level, fluidPos)) {
+                            storage.removeTraceById(trace.id, fluidPos)
+                            continue
+                        }
                         val support = trace.support
                         if (support != null) {
                             val supportChunk = level.chunkSource.getChunkNow(support.position.x shr 4, support.position.z shr 4)
@@ -92,22 +118,20 @@ class ErosionService(
                 // Unknown archive bytes cannot authorize pruning or become an empty tile.
                 ShardRead.Loading, is ShardRead.Unavailable, is ShardRead.Corrupt, is ShardRead.Unsupported -> Unit
             }
+            records
         }
         if (tick % 20 == 0) storage.tickFlush()
-        return visited
+        return visited + fluid.attempts
     }
 
-    fun onFluidTick(blockPos: BlockPos) {
-        storage.removeBySupport(blockPos)
-        storage.removeByPosition(blockPos)
-        for (dx in -1..1) for (dz in -1..1) {
-            val p = BlockPos(blockPos.x + dx, blockPos.y, blockPos.z + dz)
-            storage.removeBySupport(p)
-            storage.removeByPosition(p)
-        }
+    fun onFluidPlacement(blockPos: BlockPos, expected: BlockState, gameTime: Long) {
+        // Only the block created by the fluid event is eligible. Flow over unchanged ground
+        // is observed separately during the loaded sweep, not guessed from a 3×3 area.
+        if (!fluidEvents.offer(gameTime, FluidEvent(blockPos.immutable(), expected))) skippedFluidEvents++
     }
 
     companion object {
+        private val LOG = LoggerFactory.getLogger(ErosionService::class.java)
         internal const val MAX_RECORDS_PER_TICK = 4096
         private const val RECORDS_PER_CHUNK_SLICE = 128
         private const val MAX_CHUNKS_PER_TICK = 64

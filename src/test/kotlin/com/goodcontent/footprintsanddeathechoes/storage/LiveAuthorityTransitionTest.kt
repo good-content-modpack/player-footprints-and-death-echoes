@@ -14,6 +14,42 @@ import java.util.concurrent.TimeUnit
 class LiveAuthorityTransitionTest {
     private val shard = TraceShardId("minecraft:overworld", 0, 0)
 
+    @Test fun snapshotWorkSharesOneTickAllowanceWithoutLosingDirtyAuthority() {
+        val io = TraceIoCoordinator()
+        try {
+            val cap = TraceAuthorityBudget.MAX_SHARD_BYTES
+            val nether = TraceShardId("minecraft:the_nether", 0, 0)
+            assertTrue(io.reserveDirty(shard, cap, 2, cap * 2))
+            assertTrue(io.reserveDirty(nether, cap, 2, cap * 2))
+            assertTrue(io.chargeSnapshot(18, cap - 512))
+            assertFalse(io.chargeSnapshot(18, cap))
+            assertTrue(io.chargeSnapshot(18, 512))
+            assertFalse(io.chargeSnapshot(18, 1))
+            assertEquals(2 to cap * 2, io.dirtyBacklog())
+            assertTrue(io.chargeSnapshot(19, cap))
+        } finally { io.shutdown() }
+    }
+
+    @Test fun stagedSnapshotUsesCapturedRecordsAndOwnRevisionAfterLiveStateChanges() {
+        val state = TraceShardState()
+        val id = UUID(1, 2)
+        val pos = BlockPos(3, 68, 3)
+        val note = TraceAnnotation(id, "captured", "pin", 0xFFFFFF, pos, pos, GLOBAL_TEAM, 1, UUID(2, 2))
+        val updated = note.copy(text = "staged", revision = 2)
+        state.putAnnotation(note)
+        val snapshot = state.persistenceSnapshot()
+        val newer = note.copy(text = "live", revision = 3)
+        state.applyPublishedAnnotation(id, newer, UUID(3, 1))
+        val request = UUID(3, 2)
+        val staged = snapshot.withNote(id, updated, request, snapshot.archiveRevision + 2)
+        assertEquals(note, snapshot.annotations.single())
+        assertEquals(newer, state.annotationById(id))
+        assertEquals(updated, staged.annotations.single())
+        assertEquals(request, staged.noteReceipts[id])
+        assertEquals(snapshot.generation, staged.generation)
+        assertFalse(snapshotCompletionClearsDirty(staged.generation, state.currentGeneration(), published = true))
+    }
+
     @Test fun publicationCatalogSurvivesEvictionWithoutRestart() {
         val catalog = TraceShardCatalog()
         val live = linkedSetOf(shard)
@@ -72,7 +108,7 @@ class LiveAuthorityTransitionTest {
         val budget = TraceAuthorityBudget()
         val mib = 1024 * 1024
         assertTrue(budget.reserveQueue(60 * mib, 64, 128L * mib, note = true))
-        assertFalse(budget.reserveQueue(8 * mib, 64, 128L * mib, write = true))
+        assertFalse(budget.reserveQueue(8 * mib, 64, 128L * mib))
         assertTrue(budget.borrowNoteRead(64 * mib, 128L * mib))
         assertEquals(1 to 124L * mib, budget.queueSnapshot(), "worker completion alone does not free read result")
         assertFalse(budget.reserveQueue(64 * mib, 64, 128L * mib))
@@ -140,6 +176,23 @@ class LiveAuthorityTransitionTest {
             io.release(64)
             assertEquals(0 to 0L, io.backlog())
         } finally { io.shutdown() }
+    }
+
+    @Test fun theMinimumQueueLeavesOneReconciliationReadAndRefusesUnownedResize() {
+        val budget = TraceAuthorityBudget()
+        val shardBytes = TraceAuthorityBudget.MAX_SHARD_BYTES.toInt()
+        val minimum = TraceAuthorityBudget.MIN_QUEUE_BYTES
+        assertTrue(budget.reserveQueue(shardBytes, 2, minimum, note = true))
+        assertFalse(budget.reserveQueue(1, 2, minimum))
+        assertTrue(budget.borrowNoteRead(shardBytes, minimum))
+        assertFalse(budget.resizeQueue(shardBytes, 1, minimum), "borrowed result does not own a queue reservation")
+        assertFalse(budget.resizeQueue(shardBytes - 1, 0, minimum, note = true), "cannot refund a size that was never charged")
+        assertEquals(1 to minimum, budget.queueSnapshot())
+        assertTrue(budget.resizeQueue(shardBytes, shardBytes - 10, minimum, note = true))
+        budget.releaseBorrowedRead(shardBytes)
+        budget.releaseQueue(shardBytes - 10, note = true)
+        assertEquals(0 to 0L, budget.queueSnapshot())
+        assertTrue(budget.reserveQueue(shardBytes, 1, minimum))
     }
 
     @Test fun predictedReservationRefundAndUpsizeFailureAreAtomic() {

@@ -21,27 +21,35 @@ class AnnotationEchoPlayback(private val random: Random = Random.Default) {
         }
     }
 
-    fun due(id: String, nowMillis: Long, activeCount: Int): Boolean {
+    fun onSightClosed() { states.values.forEach { it.scheduledAt = Long.MAX_VALUE } }
+
+    fun due(id: String, nowMillis: Long, activeCount: Int, alreadyPlaying: Boolean = false): Boolean {
+        val state = states[id] ?: return false
+        if (alreadyPlaying || activeCount >= MAX_SIMULTANEOUS || state.scheduledAt == Long.MAX_VALUE || nowMillis < state.scheduledAt) return false
+        return started(state, nowMillis)
+    }
+
+    fun observeOutside(id: String, nowMillis: Long) {
+        val state = states[id] ?: return
+        if (!state.approachArmed && state.leftAt == Long.MIN_VALUE) state.leftAt = nowMillis
+    }
+
+    fun approach(id: String, inside: Boolean, nowMillis: Long, activeCount: Int = 0, alreadyPlaying: Boolean = false): Boolean {
+        if (!inside) { observeOutside(id, nowMillis); return false }
         val state = states.getOrPut(id, ::NotePlaybackState)
-        if (activeCount >= MAX_SIMULTANEOUS || nowMillis < state.scheduledAt) return false
+        if (state.leftAt != Long.MIN_VALUE && nowMillis - state.leftAt >= REARM_MILLIS) state.approachArmed = true
+        state.leftAt = Long.MIN_VALUE
+        if (!state.approachArmed) return false
+        if (alreadyPlaying) { state.approachArmed = false; return false }
+        if (activeCount >= MAX_SIMULTANEOUS) return false
+        state.approachArmed = false
+        return started(state, nowMillis)
+    }
+
+    private fun started(state: NotePlaybackState, nowMillis: Long): Boolean {
         state.scheduledAt = Long.MAX_VALUE
         state.cooldownUntil = nowMillis + random.nextLong(25_000, 40_001)
         return true
-    }
-
-    fun approach(id: String, inside: Boolean, nowMillis: Long): Boolean {
-        val state = states.getOrPut(id, ::NotePlaybackState)
-        if (inside && state.approachArmed) {
-            state.approachArmed = false
-            state.leftAt = Long.MIN_VALUE
-            return true
-        }
-        if (inside && !state.approachArmed && state.leftAt != Long.MIN_VALUE) state.leftAt = Long.MIN_VALUE
-        if (!inside) {
-            if (state.leftAt == Long.MIN_VALUE) state.leftAt = nowMillis
-            if (!state.approachArmed && nowMillis - state.leftAt >= REARM_MILLIS) state.approachArmed = true
-        }
-        return false
     }
 
     fun invalidate(id: String) { states.remove(id) }

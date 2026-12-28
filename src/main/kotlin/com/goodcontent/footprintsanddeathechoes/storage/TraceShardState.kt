@@ -20,8 +20,24 @@ internal fun annotationStorageBytes(note: TraceAnnotation): Long =
     76L + modifiedUtfSize(note.id.toString()) + modifiedUtfSize(note.text) + modifiedUtfSize(note.icon) +
         modifiedUtfSize(note.team.id) + (note.encodedEcho?.size ?: 0).toLong()
 
+// At most one shard-width in any direction, keeping synchronous shard admission bounded.
+internal fun requireErosionRadius(radius: Int) { require(radius in 0..256) { "erosion radius must be between 0 and 256 blocks" } }
+
 internal fun requireErosionFactor(factor: Double) {
     require(factor in 0.0..1.0) { "erosion factor must be finite and between zero and one" }
+}
+
+internal data class TracePersistenceSnapshot(
+    val footTraces: List<FootTrace>, val annotations: List<TraceAnnotation>, val seenStates: List<SeenStateRecord>,
+    val tileRevisions: Map<TraceTileId, Long>, val noteReceipts: Map<UUID, UUID>,
+    val generation: Long, val archiveRevision: Long,
+) {
+    fun withNote(id: UUID, replacement: TraceAnnotation?, request: UUID, revision: Long): TracePersistenceSnapshot =
+        copy(annotations = buildList {
+            annotations.filterTo(this) { it.id != id }
+            replacement?.let(::add)
+        }, seenStates = if (replacement != null) seenStates else seenStates.filter { it.annotationId != id },
+            noteReceipts = LinkedHashMap(noteReceipts).apply { put(id, request) }, archiveRevision = revision)
 }
 
 class TraceShardState {
@@ -39,7 +55,7 @@ class TraceShardState {
     private val tracesByTile: MutableMap<TraceTileId, LinkedHashMap<UUID, FootTrace>> = mutableMapOf()
     private val livingTraceCounts: MutableMap<TraceTileId, Int> = mutableMapOf()
     private val traceOrdinalById: MutableMap<UUID, Long> = mutableMapOf()
-    private val traceIdsByTileOrdinal: MutableMap<TraceTileId, TreeMap<Long, UUID>> = mutableMapOf()
+    private val traceIdsByTileOrdinal = TreeMap<TraceTileId, TreeMap<Long, UUID>>(summaryTileOrder)
     private var nextTraceOrdinal = 1L
     /** Rebuildable temporal candidates; spatial bounds remain an exact final filter. */
     private val tracesByCreatedAt: NavigableTraceIndex = NavigableTraceIndex()
@@ -49,7 +65,7 @@ class TraceShardState {
     private val annotationsById: MutableMap<UUID, TraceAnnotation> = mutableMapOf()
     private val annotationsByTile: MutableMap<TraceTileId, LinkedHashMap<UUID, TraceAnnotation>> = mutableMapOf()
     private val noteOrdinalById: MutableMap<UUID, Long> = mutableMapOf()
-    private val noteIdsByTileOrdinal: MutableMap<TraceTileId, TreeMap<Long, UUID>> = mutableMapOf()
+    private val noteIdsByTileOrdinal = TreeMap<TraceTileId, TreeMap<Long, UUID>>(summaryTileOrder)
     private var nextNoteOrdinal = 1L
     private val seenByAnnotation: MutableMap<UUID, MutableSet<Pair<UUID, UUID>>> = mutableMapOf()
     @Volatile
@@ -60,6 +76,22 @@ class TraceShardState {
     private var archiveRevision: Long = 0
     /** Path-invalidating revision. Additive captures and non-erasing rain retain valid routes. */
     private var guidanceRevision: Long = 0
+    private var annotationRevision: Long = 0
+    private var summaryObserver: SummaryMutationObserver? = null
+
+    @Synchronized internal fun attachSummaryObserver(observer: SummaryMutationObserver) {
+        check(summaryObserver == null) { "Concurrent summary work for one shard" }
+        summaryObserver = observer
+    }
+    @Synchronized internal fun detachSummaryObserver(observer: SummaryMutationObserver) {
+        if (summaryObserver === observer) summaryObserver = null
+    }
+
+    @Synchronized internal fun summaryHorizons(): Pair<Long, Long> = nextTraceOrdinal - 1L to nextNoteOrdinal - 1L
+    @Synchronized internal fun nextSummaryTrace(after: SummaryRowPosition?, horizon: Long): Pair<SummaryRowPosition, FootTrace?>? =
+        nextSummaryRow(traceIdsByTileOrdinal, after, horizon)?.let { (pos, id) -> pos to id?.let { requireNotNull(tracesById[it]) } }
+    @Synchronized internal fun nextSummaryNote(after: SummaryRowPosition?, horizon: Long): Pair<SummaryRowPosition, TraceAnnotation?>? =
+        nextSummaryRow(noteIdsByTileOrdinal, after, horizon)?.let { (pos, id) -> pos to id?.let { requireNotNull(annotationsById[it]) } }
 
     @Synchronized
     fun markDirty() {
@@ -85,8 +117,16 @@ class TraceShardState {
         copy.nextTileRevision = nextTileRevision
         copy.archiveRevision = archiveRevision
         copy.guidanceRevision = guidanceRevision
+        copy.annotationRevision = annotationRevision
         return copy to generation
     }
+
+    /** Only data needed by the codec; no live query or ordinal indexes are built or shared. */
+    @Synchronized
+    internal fun persistenceSnapshot(): TracePersistenceSnapshot = TracePersistenceSnapshot(
+        footTraces.toList(), annotations.toList(), seenStates.toList(), tileRevisions.toMap(), noteReceipts.toMap(),
+        generation, archiveRevision,
+    )
 
     @Synchronized
     internal fun archiveRevision(): Long = archiveRevision
@@ -110,6 +150,12 @@ class TraceShardState {
 
     @Synchronized
     internal fun invalidateGuidance() { guidanceRevision++ }
+
+    @Synchronized
+    internal fun annotationRevision(): Long = annotationRevision
+
+    @Synchronized
+    internal fun invalidateAnnotationViews() { annotationRevision++; invalidateGuidance() }
 
     @Synchronized
     fun footTracesSnapshot(): List<FootTrace> = footTraces.toList()
@@ -154,6 +200,7 @@ class TraceShardState {
     fun addFootTrace(trace: FootTrace) {
         require(trace.kind != TraceKind.FOOTPRINT || trace.support != null) { "footprint trace has no supporting block" }
         require(!containsFootTrace(trace.id)) { "duplicate trace ID" }
+        check(canAdvanceTiles(1)) { "trace tile revision exhausted" }
         footTraces += trace
         estimatedFootBytes += traceStorageBytes(trace)
         indexTrace(trace)
@@ -163,10 +210,13 @@ class TraceShardState {
     /** Atomically inserts a capture unless its stable ID is already present. */
     @Synchronized
     internal fun addFootTraceIfAbsent(trace: FootTrace): Boolean {
-        if (tracesById.containsKey(trace.id)) return false
+        if (tracesById.containsKey(trace.id) || !canAdvanceTiles(1)) return false
         addFootTrace(trace)
         return true
     }
+
+    @Synchronized
+    internal fun canAdvanceTiles(count: Int): Boolean = count.toLong() <= Long.MAX_VALUE - nextTileRevision
 
     @Synchronized
     fun tileRevision(chunkX: Int, chunkZ: Int): Long = tileRevisions[TraceTileId(chunkX, chunkZ)] ?: 0L
@@ -271,6 +321,14 @@ class TraceShardState {
     fun removeBySupport(position: BlockPos): Int = eraseRecords(tracesBySupport[position].orEmpty().mapNotNull(tracesById::get))
 
     @Synchronized
+    internal fun washBefore(position: BlockPos, eventTime: Long): Boolean {
+        val affected = tracesByPosition[position].orEmpty() + tracesBySupport[position].orEmpty()
+        val matches = affected.mapNotNull(tracesById::get).filter { it.createdAt < eventTime }
+        // Same-tick records are ambiguous. Never erase a newer or possibly newer footprint.
+        return matches.isEmpty() || eraseRecords(matches) == matches.size
+    }
+
+    @Synchronized
     internal fun removeTraceById(id: UUID): Int = eraseRecords(listOfNotNull(tracesById[id]))
 
     @Synchronized
@@ -287,29 +345,34 @@ class TraceShardState {
         })
 
     @Synchronized
-    fun updateWeakness(position: BlockPos, factor: Double) {
+    fun updateWeakness(position: BlockPos, radius: Int, factor: Double) {
         requireErosionFactor(factor)
-        val candidates = tracesInTiles(position.offset(-9, 0, -9), position.offset(9, 0, 9))
-        val changedTiles = mutableSetOf<TraceTileId>()
-        var erased = false
-        for (trace in candidates) {
+        requireErosionRadius(radius)
+        val candidates = tracesInTiles(position.offset(-radius, 0, -radius), position.offset(radius, 0, radius))
+        val multiplier = factor.toFloat()
+        val radiusSquared = radius.toLong() * radius
+        val changes = candidates.filter { trace ->
             val p = trace.blockPos
-            val dx = p.x - position.x
-            val dz = p.z - position.z
-            if (dx * dx + dz * dz > 80) continue
-            val next = trace.strength * factor.toFloat()
+            val dx = p.x.toLong() - position.x
+            val dz = p.z.toLong() - position.z
+            val next = trace.strength * multiplier
+            dx * dx + dz * dz <= radiusSquared && (next <= 0.04f || next != trace.strength)
+        }
+        val changedTiles = changes.mapTo(mutableSetOf()) { TraceTileId.containing(it.blockPos) }
+        if (!canAdvanceTiles(changedTiles.size)) return
+        var erased = false
+        for (trace in changes) {
+            val next = trace.strength * multiplier
             if (next <= 0.04f) {
                 if (footTraces.remove(trace)) {
                     removeIndexedTrace(trace)
                     estimatedFootBytes -= traceStorageBytes(trace)
-                    changedTiles += TraceTileId.containing(trace.blockPos)
                     erased = true
                 }
-            } else if (next != trace.strength) {
+            } else {
                 val updated = trace.copy(strength = next)
                 footTraces.replace(updated)
                 replaceIndexedTrace(trace, updated)
-                changedTiles += TraceTileId.containing(trace.blockPos)
             }
         }
         if (erased) invalidateGuidance()
@@ -320,6 +383,7 @@ class TraceShardState {
     fun updateTraceWeakness(traceId: java.util.UUID, factor: Double): Boolean {
         requireErosionFactor(factor)
         val trace = footTraces.byId(traceId)?.takeIf { it.surviving } ?: return false
+        if (!canAdvanceTiles(1)) return false
         val next = trace.strength * factor.toFloat()
         if (next <= 0.04f) {
             footTraces.remove(trace)
@@ -339,9 +403,29 @@ class TraceShardState {
     @Synchronized
     fun annotationById(id: java.util.UUID): TraceAnnotation? = annotationsById[id]
 
-    /** Called only after a note publication completed; never replaces intervening footprint changes. */
     @Synchronized
     internal fun applyPublishedAnnotation(id: UUID, replacement: TraceAnnotation?, requestId: UUID) {
+        applyNoteContent(id, replacement, requestId)
+        markDirty()
+    }
+
+    /** Advance the logical generation, but keep the published revision clean if nothing else changed. */
+    @Synchronized
+    internal fun applyCommittedAnnotation(id: UUID, replacement: TraceAnnotation?, requestId: UUID,
+                                          capturedGeneration: Long, publishedRevision: Long) {
+        val sameGeneration = generation == capturedGeneration
+        applyNoteContent(id, replacement, requestId)
+        if (sameGeneration) {
+            generation++
+            archiveRevision = publishedRevision
+            dirty = false
+        } else {
+            archiveRevision = maxOf(archiveRevision, publishedRevision)
+            markDirty()
+        }
+    }
+
+    private fun applyNoteContent(id: UUID, replacement: TraceAnnotation?, requestId: UUID) {
         val old = annotationsById[id]
         val ordinal = noteOrdinalById[id]
         if (old != null) {
@@ -359,8 +443,7 @@ class TraceShardState {
             removeSeenForAnnotation(id)
         }
         noteReceipts[id] = requestId
-        invalidateGuidance()
-        markDirty()
+        invalidateAnnotationViews()
     }
 
     @Synchronized
@@ -369,7 +452,7 @@ class TraceShardState {
         annotations.add(annotation)
         estimatedNoteBytes += annotationStorageBytes(annotation)
         indexAnnotation(annotation)
-        invalidateGuidance()
+        invalidateAnnotationViews()
         markDirty()
     }
 
@@ -380,7 +463,7 @@ class TraceShardState {
         annotations.add(annotation)
         estimatedNoteBytes += annotationStorageBytes(annotation)
         indexAnnotation(annotation)
-        invalidateGuidance()
+        invalidateAnnotationViews()
         markDirty()
         return true
     }
@@ -392,7 +475,7 @@ class TraceShardState {
         estimatedNoteBytes -= annotationStorageBytes(removed)
         removeIndexedAnnotation(removed)
         removeSeenForAnnotation(id)
-        invalidateGuidance()
+        invalidateAnnotationViews()
         markDirty()
         return true
     }
@@ -434,11 +517,13 @@ class TraceShardState {
 
     private fun eraseRecords(matches: Collection<FootTrace>): Int {
         if (matches.isEmpty()) return 0
+        val tiles = matches.mapTo(mutableSetOf()) { TraceTileId.containing(it.blockPos) }
+        if (!canAdvanceTiles(tiles.size)) return 0
         val removed = matches.filter { footTraces.remove(it) }
         if (removed.isEmpty()) return 0
         removed.forEach { removeIndexedTrace(it); estimatedFootBytes -= traceStorageBytes(it) }
         invalidateGuidance()
-        markTraceTilesDirty(removed.mapTo(mutableSetOf()) { TraceTileId.containing(it.blockPos) })
+        markTraceTilesDirty(tiles)
         return removed.size
     }
 
@@ -468,6 +553,7 @@ class TraceShardState {
         tracesById[trace.id] = trace
         tracesByPosition.getOrPut(trace.blockPos) { linkedSetOf() }.add(trace.id)
         trace.support?.let { tracesBySupport.getOrPut(it.position) { linkedSetOf() }.add(trace.id) }
+        summaryObserver?.trace(trace, SummaryRowPosition(tile, ordinal), 1)
     }
 
     private fun indexAnnotation(annotation: TraceAnnotation) {
@@ -476,6 +562,7 @@ class TraceShardState {
         val ordinal = noteOrdinalById.getOrPut(annotation.id) { nextNoteOrdinal++ }
         noteIdsByTileOrdinal.getOrPut(tile) { TreeMap() }[ordinal] = annotation.id
         annotationsById[annotation.id] = annotation
+        summaryObserver?.note(annotation, SummaryRowPosition(tile, ordinal), 1)
     }
 
     private fun replaceIndexedAnnotation(old: TraceAnnotation, updated: TraceAnnotation) {
@@ -490,6 +577,7 @@ class TraceShardState {
         val tile = TraceTileId.containing(annotation.position)
         noteOrdinalById.remove(annotation.id)?.let { ordinal ->
             noteIdsByTileOrdinal[tile]?.let { it.remove(ordinal); if (it.isEmpty()) noteIdsByTileOrdinal.remove(tile) }
+            summaryObserver?.note(annotation, SummaryRowPosition(tile, ordinal), -1)
         }
         annotationsByTile[tile]?.let { indexed ->
             indexed.remove(annotation.id, annotation)
@@ -517,6 +605,7 @@ class TraceShardState {
         tracesById.remove(trace.id)
         traceOrdinalById.remove(trace.id)?.let { ordinal ->
             traceIdsByTileOrdinal[tile]?.let { it.remove(ordinal); if (it.isEmpty()) traceIdsByTileOrdinal.remove(tile) }
+            summaryObserver?.trace(trace, SummaryRowPosition(tile, ordinal), -1)
         }
         tracesByPosition[trace.blockPos]?.let { it.remove(trace.id); if (it.isEmpty()) tracesByPosition.remove(trace.blockPos) }
         trace.support?.let { support -> tracesBySupport[support.position]?.let { ids ->

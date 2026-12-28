@@ -1,6 +1,9 @@
 package com.goodcontent.footprintsanddeathechoes
 
 import com.goodcontent.footprintsanddeathechoes.client.AnnotationEchoPlayback
+import com.goodcontent.footprintsanddeathechoes.client.TracesClientState
+import com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto
+import net.minecraft.world.phys.Vec3
 import com.goodcontent.footprintsanddeathechoes.domain.AnnotationComponents
 import com.goodcontent.footprintsanddeathechoes.domain.AnnotationEchoRecord
 import com.goodcontent.footprintsanddeathechoes.domain.EchoMutation
@@ -33,7 +36,9 @@ import kotlin.random.Random
 
 class AnnotationEchoTest {
     private fun frame(x: Float, channel: Float = x): EchoFrame = EchoFrame(
-        EchoRoot(x, x / 2f, -x, x / 10f, -x / 10f), FloatArray(EchoClip.BONE_CHANNEL_COUNT) { channel },
+        EchoRoot(x, x / 2f, -x, x / 10f, -x / 10f), FloatArray(EchoClip.BONE_CHANNEL_COUNT) { index ->
+            if (index % EchoClip.CHANNELS_PER_BONE >= 6) 1f else channel
+        },
     )
 
     private fun clip(vararg frames: EchoFrame): EchoClip = EchoClip(EchoEncoding.BONE, 20, intArrayOf(), frames.toList())
@@ -49,13 +54,35 @@ class AnnotationEchoTest {
     }
 
     @Test fun recentAndSelectedClipsUseOppositeAnchors() {
-        val source = clip(frame(2f), frame(4f), frame(7f))
+        val source = clip(*listOf(2f, 4f, 7f).map { x -> frame(x).let { EchoFrame(it.root.copy(bodyYaw = 0f), it.channels) } }.toTypedArray())
         val recent = AnnotationClipTools.normalize(source, ClipAnchor.END)
         assertEquals(-5f, recent.frames.first().root.x)
         assertEquals(0f, recent.frames.last().root.x)
         val selected = AnnotationClipTools.normalize(source, ClipAnchor.START)
         assertEquals(0f, selected.frames.first().root.x)
         assertEquals(5f, selected.frames.last().root.x)
+    }
+
+    @Test fun anchoredGestureKeepsForwardTravelAtAQuarterTurn() {
+        val heading = (Math.PI / 2).toFloat()
+        val first = EchoFrame(EchoRoot(2f, 0f, 7f, heading, heading), frame(0f).channels)
+        val second = EchoFrame(first.root.copy(x = 1f), first.channels) // Minecraft forward at +90 degrees is -X.
+        val source = clip(first, second)
+        val selected = AnnotationClipTools.normalize(source, ClipAnchor.START)
+        assertEquals(0f, selected.frames.last().root.bodyYaw)
+        assertEquals(0f, selected.frames.last().root.x, 1e-5f)
+        assertEquals(1f, selected.frames.last().root.z, 1e-5f)
+        val recent = AnnotationClipTools.normalize(source, ClipAnchor.END)
+        assertEquals(0f, recent.frames.first().root.x, 1e-5f)
+        assertEquals(-1f, recent.frames.first().root.z, 1e-5f)
+        assertEquals(0f, recent.frames.last().root.bodyYaw)
+    }
+
+    @Test fun staticPaddingDoesNotEatSlowCumulativeMotion() {
+        val source = clip(*Array(60) { index -> frame(0f, 0.0009f * index) })
+        val trimmed = AnnotationClipTools.trimStaticPadding(source)
+        assertTrue(trimmed.frames.size >= 58)
+        assertTrue(trimmed.frames.last().channels.first() - trimmed.frames.first().channels.first() > .05f)
     }
 
     @Test fun staticPaddingIsTrimmedButMotionRemains() {
@@ -72,6 +99,12 @@ class AnnotationEchoTest {
         AnnotationComponents.validate("", "", 0, true)
         AnnotationComponents.validate("text", "warning", AnnotationComponents.colors.getValue("red"), true)
         assertThrows(IllegalArgumentException::class.java) { AnnotationComponents.validate("", "", 0, false) }
+        for (invisible in listOf("§r", "§q\u200B\u00A0", "\uFE0F\u034F\u200D", "§")) {
+            assertThrows(IllegalArgumentException::class.java) { AnnotationComponents.validate(invisible, "", 0, false) }
+        }
+        AnnotationComponents.validate("§rBienvenue", "", 0, false)
+        AnnotationComponents.validate("\uD83D\uDE00", "", 0, false)
+        AnnotationComponents.validate("§r", "pin", AnnotationComponents.colors.getValue("cyan"), false)
         assertThrows(IllegalArgumentException::class.java) { AnnotationComponents.validate("x", "skull", 0xFFFFFF, false) }
         assertThrows(IllegalArgumentException::class.java) { AnnotationComponents.validate("x", "pin", 0x123456, false) }
     }
@@ -84,6 +117,24 @@ class AnnotationEchoTest {
         ))
         assertThrows(IllegalArgumentException::class.java) { AnnotationEchoValidation.decode(EchoClipCodec.encodeQuantized(geometry)) }
         assertThrows(IllegalArgumentException::class.java) { AnnotationEchoValidation.decode(ByteArray(AnnotationEchoRecord.MAX_ENCODED_BYTES + 1)) }
+    }
+
+    @Test fun echoedPlayerTransformsAreBoundedForNotesAndDeaths() {
+        for ((axis, unsafe) in listOf(0 to 97f, 3 to 33f, 6 to 0f, 7 to -1f, 8 to 8.25f)) {
+            val pose = frame(0f)
+            pose.channels[axis] = unsafe
+            val encoded = EchoClipCodec.encodeQuantized(clip(pose))
+            assertThrows(IllegalArgumentException::class.java) { AnnotationEchoValidation.decode(encoded) }
+            assertThrows(IllegalArgumentException::class.java) {
+                com.goodcontent.footprintsanddeathechoes.logic.DeathEchoValidation.decodeSubmission(encoded)
+            }
+        }
+        val moddedPose = frame(0f)
+        moddedPose.channels[0] = -24f; moddedPose.channels[3] = 12f; moddedPose.channels[6] = 0.125f
+        val accepted = EchoClipCodec.encodeQuantized(clip(moddedPose))
+        assertEquals(0.125f, AnnotationEchoValidation.decode(accepted).frames.single().channels[6])
+        assertEquals(-24f, com.goodcontent.footprintsanddeathechoes.logic.DeathEchoValidation.decodeSubmission(accepted).frames.single().channels[0])
+        assertThrows(IllegalArgumentException::class.java) { AnnotationEchoValidation.decode(accepted.copyOf(3)) }
     }
 
     @Test fun mutationAndEchoPacketsRoundTrip() {
@@ -136,6 +187,51 @@ class AnnotationEchoTest {
         assertEquals(0, restored.prune(mapOf(annotation to 2)))
         assertEquals(1, restored.prune(mapOf(annotation to 3)))
         assertEquals(0, restored.count())
+    }
+
+    @Test fun bothStartPathsConsumeTheDeadlineAndNewSightUsesFreshStagger() {
+        val playback = AnnotationEchoPlayback(Random(42))
+        playback.onSightOpened(listOf("approach", "automatic", "closed"), 0)
+        assertTrue(playback.approach("approach", true, 1))
+        playback.onSightOpened(listOf("approach"), 2501)
+        assertFalse(playback.due("approach", 2501, 0))
+        assertTrue(playback.due("automatic", 2501, 0))
+        assertFalse(playback.approach("automatic", true, 2502, alreadyPlaying = true))
+        assertFalse(playback.approach("automatic", true, 3500))
+        playback.onSightClosed()
+        playback.onSightOpened(listOf("closed", "automatic"), 5000)
+        assertFalse(playback.due("closed", 5000, 0))
+        assertTrue(playback.due("closed", 7501, 0))
+        assertFalse(playback.due("automatic", 7501, 0))
+    }
+
+    @Test fun distantExitAndReplacementCannotReusePreviousPlayback() {
+        com.goodcontent.footprintsanddeathechoes.config.TracesConfig.clientSpec.setConfig(
+            com.electronwill.nightconfig.core.CommentedConfig.inMemory())
+        val state = TracesClientState
+        state.clearTraceTiles()
+        val priorOverlay = state.overlayEnabled
+        state.overlayEnabled = true
+        try {
+            val first = VisibleAnnotationDto("echo", "", "", 0, 0, 0, 0, "", 1, false, hasEcho = true)
+            val second = first.copy(revision = 2, echoRevision = 2)
+            val oldClip = clip(frame(0f), frame(1f))
+            val newClip = clip(frame(0f), frame(2f))
+            val inside = Vec3(0.5, 0.5, 0.5)
+            state.replaceAnnotationMetadata(listOf(first))
+            assertTrue(state.cacheAdvertisedAnnotationEcho(first.id, 1, oldClip))
+            assertEquals(0L, state.playingAnnotationEchoes(inside, 0L).single().startedAt)
+            assertTrue(state.playingAnnotationEchoes(Vec3(30.0, 0.5, 0.5), 1000L).isEmpty())
+            assertEquals(11_000L, state.playingAnnotationEchoes(inside, 11_000L).single().startedAt)
+            state.replaceAnnotationMetadata(listOf(second))
+            assertFalse(state.cacheAdvertisedAnnotationEcho(first.id, 1, oldClip))
+            assertTrue(state.playingAnnotationEchoes(inside, 11_001L).isEmpty())
+            assertTrue(state.cacheAdvertisedAnnotationEcho(second.id, 2, newClip))
+            val active = state.playingAnnotationEchoes(inside, 11_002L).single()
+            assertEquals(2, active.dto.echoRevision)
+            assertTrue(active.clip === newClip)
+            assertEquals(11_002L, active.startedAt)
+        } finally { state.clearTraceTiles(); state.overlayEnabled = priorOverlay }
     }
 
     @Test fun playbackStaggersCapsCooldownAndRearmsApproach() {

@@ -13,5 +13,12 @@ data class VisibleAnnotationDto(
     val seen: Boolean,
     val canEdit: Boolean = false,
     val hasEcho: Boolean = false,
-    val echoRevision: Int = 0,
-)
+    val echoRevision: Int = if (hasEcho) revision else 0,
+) {
+    init {
+        require(revision >= 0) { "annotation revision is invalid" }
+        require(if (hasEcho) revision > 0 && echoRevision == revision else echoRevision == 0) {
+            "annotation echo advertisement does not match its note revision"
+        }
+    }
+}

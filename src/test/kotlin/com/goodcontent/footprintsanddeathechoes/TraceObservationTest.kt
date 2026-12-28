@@ -20,15 +20,23 @@ class TraceObservationTest {
     private fun packet(marks: List<VisibleTraceDto>) = TraceTileSnapshotPacket(1, "minecraft:overworld", 0, 0, 1, 0, 1, marks)
 
     @Test fun dictionaryRoundTripCompressionAndUnknownNames() {
-        val original = packet(List(512) { mark() } + mark(TraceOwner(bob.id)) + mark(null))
-        val buffer = FriendlyByteBuf(Unpooled.buffer())
-        try {
-            original.encode(buffer)
-            assertTrue(buffer.readableBytes() < 50_000)
-            val decoded = TraceTileSnapshotPacket.decode(buffer)
-            assertEquals(original, decoded)
-            assertEquals(0, buffer.readableBytes())
-        } finally { buffer.release() }
+        val allMarks = List(512) { mark() } + mark(TraceOwner(bob.id)) + mark(null)
+        val pages = allMarks.chunked(com.goodcontent.footprintsanddeathechoes.network.MAX_TRACE_TILE_PAGE_RECORDS)
+        var wireBytes = 0
+        val roundTrip = pages.flatMapIndexed { index, marks ->
+            val original = packet(marks).copy(pageIndex = index, pageCount = pages.size)
+            val buffer = FriendlyByteBuf(Unpooled.buffer())
+            try {
+                original.encode(buffer)
+                wireBytes += buffer.readableBytes()
+                val decoded = TraceTileSnapshotPacket.decode(buffer)
+                assertEquals(original, decoded)
+                assertEquals(0, buffer.readableBytes())
+                decoded.traces
+            } finally { buffer.release() }
+        }
+        assertEquals(allMarks, roundTrip)
+        assertTrue(wireBytes < 50_000)
     }
 
     @Test fun ownershipValidation() {
@@ -128,7 +136,9 @@ class TraceObservationTest {
         fun aim(x: Double, z: Double, clear: Boolean = true) =
             com.goodcontent.footprintsanddeathechoes.client.TraceObservationGeometry.aim(
                 net.minecraft.world.phys.Vec3(x, 0.0, z), origin, direction) { clear }
-        assertNotNull(aim(0.6, 4.0)); assertNull(aim(0.601, 4.0))
+        for (depth in listOf(0.1, 2.0, 4.0, 10.0)) {
+            assertNotNull(aim(0.6, depth)); assertNull(aim(Math.nextUp(0.6), depth))
+        }
         assertNotNull(aim(0.0, 12.0)); assertNull(aim(0.0, 12.001))
         assertNull(aim(0.0, -1.0)); assertNull(aim(0.0, 0.0)); assertNull(aim(0.0, 4.0, false))
         assertTrue(com.goodcontent.footprintsanddeathechoes.client.TraceObservationGeometry.inside(
@@ -137,7 +147,7 @@ class TraceObservationTest {
             net.minecraft.world.phys.Vec3(8.0, 3.001, 0.0), origin, 8.0, 3.0))
     }
 
-    @Test fun unchangedRevisionConfirmationRefreshesFreshnessAndEvictionInvalidatesObservation() {
+    @Test fun unchangedConfirmationRefreshesAndOnlyScopeChangesImmediatelyCancelObservation() {
         com.goodcontent.footprintsanddeathechoes.config.TracesConfig.clientSpec.setConfig(
             com.electronwill.nightconfig.core.CommentedConfig.inMemory())
         val state = com.goodcontent.footprintsanddeathechoes.client.TracesClientState
@@ -151,13 +161,20 @@ class TraceObservationTest {
             assertTrue(state.beginTraceSubscription(10, "minecraft:overworld", 0, 10_102))
             assertTrue(state.subscriptionFresh("minecraft:overworld", 10_103))
             assertEquals(1, state.nearbyTraces(0.0, 0.0, 8.0).size)
+            val far = com.goodcontent.footprintsanddeathechoes.client.TraceTileKey(100, 100)
+            assertTrue(state.acceptTraceTilePage(10, "minecraft:overworld", far, 1, 0, 1, listOf(mark().copy(x = 1600.0, z = 1600.0))))
             val epoch = state.observationEpoch
+            state.evictTraceTiles(10, "minecraft:overworld", listOf(far))
+            assertEquals(epoch, state.observationEpoch)
+            assertEquals(1, state.nearbyTraces(0.0, 0.0, 8.0).size)
             state.evictTraceTiles(10, "minecraft:overworld", listOf(key))
-            assertTrue(state.observationEpoch > epoch)
+            assertEquals(epoch, state.observationEpoch)
             assertTrue(state.nearbyTraces(0.0, 0.0, 8.0).isEmpty())
             assertFalse(state.beginTraceSubscription(9, "minecraft:overworld", 0, 10_103))
             assertFalse(state.beginTraceSubscription(10, "minecraft:the_nether", 0, 10_103))
             assertFalse(state.subscriptionFresh("minecraft:the_nether", 10_103))
+            assertTrue(state.beginTraceSubscription(11, "minecraft:the_nether", 0, 10_104))
+            assertTrue(state.observationEpoch > epoch)
         } finally { state.clearTraceTiles() }
     }
 
@@ -175,6 +192,36 @@ class TraceObservationTest {
         assertEquals("default-new", cache.getOrRequest(alice.id, "unused") { fail("duplicate lookup") })
         fresh!!("resolved-new")
         assertEquals("resolved-new", cache.getOrRequest(alice.id, "unused") { fail("duplicate lookup") })
+    }
+
+    @Test fun skinOverflowEvictsOnlyLeastRecentAndLateRequestsCannotOverwrite() {
+        val cache = com.goodcontent.footprintsanddeathechoes.client.TraceSkinCache<String>(2, 50)
+        val charlie = UUID(3, 3)
+        var stale: ((String) -> Unit)? = null
+        var current: ((String) -> Unit)? = null
+        cache.getOrRequest(alice.id, "a", 0) { it("skin-a") }
+        cache.getOrRequest(bob.id, "b", 0) { stale = it }
+        assertEquals("skin-a", cache.getOrRequest(alice.id, "a", 1) { fail("warm A refreshed") })
+        cache.getOrRequest(charlie, "c", 2) { it("skin-c") }
+        assertEquals("skin-a", cache.getOrRequest(alice.id, "a", 3) { fail("overflow cleared A") })
+        assertEquals("b2", cache.getOrRequest(bob.id, "b2", 4) { current = it })
+        stale!!("obsolete")
+        assertEquals("b2", cache.getOrRequest(bob.id, "b2", 5) { fail("pending repeated") })
+        current!!("skin-b")
+        assertEquals("skin-b", cache.getOrRequest(bob.id, "b2", 6) { fail("resolved lookup repeated") })
+    }
+
+    @Test fun missingSkinCallbackCanRetryAndLiveOwnerBypassesOfflineFallback() {
+        val cache = com.goodcontent.footprintsanddeathechoes.client.TraceSkinCache<String>(2, 50)
+        var stale: ((String) -> Unit)? = null
+        var retry: ((String) -> Unit)? = null
+        assertEquals("fallback", cache.getOrRequest(alice.id, "fallback", 0) { stale = it })
+        assertEquals("fallback", cache.getOrRequest(alice.id, "fallback", 49) { fail("too early to retry") })
+        assertEquals("live", cache.getOrRequest(alice.id, "fallback", 50, live = "live") { fail("no offline request needed") })
+        assertEquals("fallback", cache.getOrRequest(alice.id, "fallback", 51) { retry = it })
+        stale!!("obsolete")
+        retry!!("resolved")
+        assertEquals("resolved", cache.getOrRequest(alice.id, "fallback", 52) { fail("resolved request repeated") })
     }
 
     @Test fun dimensionTransitionPreservesSessionCooldownButLogoutResetsIt() {

@@ -63,7 +63,7 @@ class AnnotationService(private val storage: TraceStorageManager) : AnnotationAp
             EchoMutation.REPLACE -> echo
             EchoMutation.REMOVE -> null
         }
-        val valid = try { validateInput(text, icon, color, nextEcho) } catch (_: IllegalArgumentException) {
+        val valid = try { validateInput(text, icon, color, nextEcho, mutation == EchoMutation.REPLACE) } catch (_: IllegalArgumentException) {
             return NoteMutationResult.Rejected(NoteRejectReason.INVALID_INPUT)
         }
         if (valid != null && !current.hasEcho)
@@ -123,10 +123,10 @@ class AnnotationService(private val storage: TraceStorageManager) : AnnotationAp
             NoteRejectReason.STORAGE_CAPACITY else null
     }
 
-    private fun validateInput(text: String, icon: String, color: Int, echo: ByteArray?): ByteArray? {
-        // A null result is also a valid no-echo note; exceptions are handled by each caller.
+    private fun validateInput(text: String, icon: String, color: Int, echo: ByteArray?, validateClip: Boolean = true): ByteArray? {
+        // Existing echo bytes may remain untouched while the owner edits text.
         AnnotationComponents.validate(text, icon, color, echo != null)
-        echo?.let { com.goodcontent.footprintsanddeathechoes.logic.AnnotationEchoValidation.decode(it) }
+        if (validateClip) echo?.let(AnnotationEchoValidation::decode)
         return echo?.copyOf()
     }
 
@@ -139,19 +139,23 @@ class AnnotationService(private val storage: TraceStorageManager) : AnnotationAp
         storage.setSeen(player, annotationId, revision)
     }
 
-    fun acknowledgeViewed(viewer: Player, annotationId: UUID, revision: Int): Boolean {
-        val annotation = storage.annotationById(annotationId) ?: return false
-        if (annotation.revision != revision) return false
+    internal fun acknowledgeViewed(viewer: Player, annotationId: UUID, revision: Int): ViewedReceipt = classifyViewedReceipt {
+        val annotation = storage.annotationById(annotationId) ?: return@classifyViewedReceipt ViewedReceipt.REJECTED
+        if (annotation.revision != revision) return@classifyViewedReceipt ViewedReceipt.REJECTED
         if (viewer.distanceToSqr(
                 annotation.position.x + 0.5,
                 annotation.position.y + 0.5,
                 annotation.position.z + 0.5,
             ) > 100.0
-        ) return false
-        storage.setSeen(viewer.uuid, annotationId, revision)
-        return true
+        ) return@classifyViewedReceipt ViewedReceipt.REJECTED
+        if (storage.setSeen(viewer.uuid, annotationId, revision)) ViewedReceipt.RECORDED else ViewedReceipt.UNAVAILABLE
     }
 
     private fun canModerate(viewer: Player): Boolean = (viewer as? ServerPlayer)?.hasPermissions(2) == true
 
 }
+
+internal enum class ViewedReceipt { RECORDED, REJECTED, UNAVAILABLE }
+
+internal inline fun classifyViewedReceipt(action: () -> ViewedReceipt): ViewedReceipt = try { action() }
+catch (_: TraceReadUnavailableException) { ViewedReceipt.UNAVAILABLE }

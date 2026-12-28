@@ -34,7 +34,9 @@ object GuidancePathModel {
         if (closestSegment < 0 || closestDistanceSquared > reach * reach) return path
         return buildList {
             add(closestPoint!!)
-            addAll(path.drop(closestSegment + 1))
-        }.distinctBy { Triple(it.x, it.y, it.z) }
+            for (index in closestSegment + 1 until path.size) {
+                if (path[index] != last()) add(path[index])
+            }
+        }
     }
 }

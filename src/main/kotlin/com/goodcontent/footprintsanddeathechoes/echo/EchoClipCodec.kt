@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 import kotlin.math.roundToInt
@@ -19,6 +20,8 @@ object EchoClipCodec {
     private const val MAGIC = 0x4543484F
     private const val VERSION = 1
     private const val SCALE = 4096f
+    private const val MAX_VALUE = 2048f
+    private const val MAX_QUANTIZED = 8_388_608L
     private const val MAX_ENCODED_BYTES = 16 * 1024 * 1024
 
     fun encodeRaw(clip: EchoClip): ByteArray = ByteArrayOutputStream().use { bytes ->
@@ -54,25 +57,29 @@ object EchoClipCodec {
                     writeSignedVarInt(output, delta)
                     previous[index] = quantized
                 }
+                require(output.size() <= MAX_ENCODED_BYTES) { "encoded echo is too large" }
             }
         }
         bytes.toByteArray()
     }
 
-    fun decodeQuantized(encoded: ByteArray): EchoClip {
+    fun decodeQuantized(encoded: ByteArray): EchoClip = try {
         require(encoded.size <= MAX_ENCODED_BYTES) { "encoded echo is too large" }
         DataInputStream(ByteArrayInputStream(encoded)).use { input ->
             val header = readHeader(input)
             require(header.quantized) { "echo is not quantized" }
-            val previous = IntArray(5 + header.channelCount)
+            val perFrame = 5 + header.channelCount
+            require(header.frameCount.toLong() * perFrame <= input.available()) { "encoded echo frame headers exceed available bytes" }
+            val previous = IntArray(perFrame)
             val frames = ArrayList<EchoFrame>(header.frameCount)
-            repeat(header.frameCount) { frameIndex ->
+            repeat(header.frameCount) {
                 val values = FloatArray(previous.size)
                 for (index in values.indices) {
                     val delta = readSignedVarInt(input)
-                    val quantized = if (frameIndex == 0) delta else previous[index] + delta
-                    previous[index] = quantized
-                    values[index] = quantized / SCALE
+                    val quantized = previous[index].toLong() + delta.toLong()
+                    require(quantized in -MAX_QUANTIZED..MAX_QUANTIZED) { "echo channel is outside codec range" }
+                    previous[index] = quantized.toInt()
+                    values[index] = previous[index] / SCALE
                 }
                 frames += EchoFrame(
                     EchoRoot(values[0], values[1], values[2], values[3], values[4]),
@@ -80,8 +87,10 @@ object EchoClipCodec {
                 )
             }
             require(input.read() == -1) { "encoded echo has trailing data" }
-            return EchoClip(header.encoding, header.sampleRate, header.topology, frames)
+            EchoClip(header.encoding, header.sampleRate, header.topology, frames)
         }
+    } catch (truncated: EOFException) {
+        throw IllegalArgumentException("encoded echo is truncated", truncated)
     }
 
     fun measure(clip: EchoClip): EchoSizeMeasurement {
@@ -91,7 +100,9 @@ object EchoClipCodec {
     }
 
     fun deflate(bytes: ByteArray): ByteArray = ByteArrayOutputStream().use { result ->
-        DeflaterOutputStream(result, Deflater(Deflater.BEST_COMPRESSION)).use { it.write(bytes) }
+        val deflater = Deflater(Deflater.BEST_COMPRESSION)
+        try { DeflaterOutputStream(result, deflater).use { it.write(bytes) } }
+        finally { deflater.end() }
         result.toByteArray()
     }
 
@@ -125,8 +136,10 @@ object EchoClipCodec {
         return Header(EchoEncoding.entries[encodingOrdinal], quantized, sampleRate, frameCount, channelCount, topology)
     }
 
+    fun acceptsChannel(value: Float): Boolean = value.isFinite() && value in -MAX_VALUE..MAX_VALUE
+
     private fun quantize(value: Float): Int {
-        require(value.isFinite() && value in -2048f..2048f) { "echo channel is outside codec range" }
+        require(acceptsChannel(value)) { "echo channel is outside codec range" }
         return (value * SCALE).roundToInt()
     }
 
@@ -142,12 +155,15 @@ object EchoClipCodec {
 
     private fun readUnsignedVarInt(input: DataInputStream): Int {
         var result = 0
-        var shift = 0
-        while (shift < 35) {
+        for (group in 0..4) {
             val byte = input.readUnsignedByte()
-            result = result or ((byte and 0x7F) shl shift)
-            if ((byte and 0x80) == 0) return result
-            shift += 7
+            val value = byte and 0x7F
+            if (group == 4) require(byte <= 0x07) { "echo varint exceeds positive signed int range" }
+            result = result or (value shl (group * 7))
+            if ((byte and 0x80) == 0) {
+                require(group == 0 || value != 0) { "echo varint uses an overlong encoding" }
+                return result
+            }
         }
         throw IllegalArgumentException("echo varint is too long")
     }

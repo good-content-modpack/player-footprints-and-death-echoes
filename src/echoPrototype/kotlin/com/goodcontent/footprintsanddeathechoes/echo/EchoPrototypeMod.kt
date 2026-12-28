@@ -26,12 +26,20 @@ class EchoPrototypeMod {
 }
 
 internal object EchoPrototypeKeys {
-    val quarkWave = KeyMapping("key.footprints_and_death_echoes_echo_prototype.quark_wave", GLFW.GLFW_KEY_F4, CATEGORY)
-    val syntheticBend = KeyMapping("key.footprints_and_death_echoes_echo_prototype.synthetic", GLFW.GLFW_KEY_F6, CATEGORY)
-    val duration = KeyMapping("key.footprints_and_death_echoes_echo_prototype.duration", GLFW.GLFW_KEY_F7, CATEGORY)
-    val record = KeyMapping("key.footprints_and_death_echoes_echo_prototype.record", GLFW.GLFW_KEY_F8, CATEGORY)
+    lateinit var quarkWave: KeyMapping
+        private set
+    lateinit var syntheticBend: KeyMapping
+        private set
+    lateinit var duration: KeyMapping
+        private set
+    lateinit var record: KeyMapping
+        private set
 
     fun register(event: RegisterKeyMappingsEvent) {
+        quarkWave = KeyMapping("key.footprints_and_death_echoes_echo_prototype.quark_wave", GLFW.GLFW_KEY_F4, CATEGORY)
+        syntheticBend = KeyMapping("key.footprints_and_death_echoes_echo_prototype.synthetic", GLFW.GLFW_KEY_F6, CATEGORY)
+        duration = KeyMapping("key.footprints_and_death_echoes_echo_prototype.duration", GLFW.GLFW_KEY_F7, CATEGORY)
+        record = KeyMapping("key.footprints_and_death_echoes_echo_prototype.record", GLFW.GLFW_KEY_F8, CATEGORY)
         event.register(quarkWave)
         event.register(syntheticBend)
         event.register(duration)

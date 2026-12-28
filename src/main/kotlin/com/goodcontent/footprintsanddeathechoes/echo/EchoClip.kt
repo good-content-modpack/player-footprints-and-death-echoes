@@ -54,6 +54,20 @@ class EchoClip(
         }
     }
 
+    /** Live player gestures use model pixels, radians and positive per-axis scale. */
+    fun validateBoneTransforms() {
+        if (encoding != EchoEncoding.BONE) return
+        for (frame in frames) for (base in frame.channels.indices step CHANNELS_PER_BONE) {
+            for (component in 0..2) {
+                require(frame.channels[base + component] in -96f..96f) { "echo bone translation is excessive" }
+                require(frame.channels[base + component + 3] in -32f..32f) {
+                    "echo bone rotation is excessive"
+                }
+                require(frame.channels[base + component + 6] in (1f / 64f)..8f) { "echo bone scale is invalid" }
+            }
+        }
+    }
+
     companion object {
         const val SAMPLE_RATE = 20
         const val MAX_SAMPLE_RATE = 40
@@ -78,7 +92,10 @@ object EchoPlayback {
         val first = clip.frames[firstIndex]
         val second = clip.frames[secondIndex]
         val channels = FloatArray(clip.channelCount) { index ->
-            lerp(first.channels[index], second.channels[index], amount)
+            val from = first.channels[index]
+            val to = second.channels[index]
+            if (clip.encoding == EchoEncoding.BONE && index % EchoClip.CHANNELS_PER_BONE in 3..5) lerpAngle(from, to, amount)
+            else lerp(from, to, amount)
         }
         return EchoFrame(
             EchoRoot(

@@ -94,6 +94,80 @@ class DeathTraceTest {
     }
 
     @Test
+    fun `malformed stored echo stays on disk without using a visible or retention slot`() {
+        val owner = UUID.randomUUID()
+        val valid = echo(owner, pool(owner, 10), 10)
+        val rejected = echo(owner, pool(owner, 20), 20)
+        val stored = DeathTraceSavedData().apply {
+            addEcho(valid, maxTotal = 2, maxPerPlayer = 2)
+            addEcho(rejected, maxTotal = 2, maxPerPlayer = 2)
+        }.save(CompoundTag())
+        val rows = stored.getList("echoes", net.minecraft.nbt.Tag.TAG_COMPOUND.toInt())
+        val malformed = rows.getCompound(1).apply { putByteArray("clip", byteArrayOf(0)) }.copy()
+        val restored = DeathTraceSavedData.load(stored)
+        assertEquals(1, restored.echoCount())
+        assertEquals(listOf(valid.id), restored.echoesWithin(-10.0, 10.0, -10.0, 10.0).map { it.id })
+        assertEquals(null, restored.echoById(rejected.id.toString(), rejected.createdAt))
+        assertThrows(IllegalArgumentException::class.java) { restored.addEcho(rejected, 1, 1) }
+        val next = echo(owner, pool(owner, 30), 30)
+        restored.addEcho(next, maxTotal = 1, maxPerPlayer = 1)
+        val reserialized = restored.save(CompoundTag())
+        val savedRows = reserialized.getList("echoes", net.minecraft.nbt.Tag.TAG_COMPOUND.toInt())
+        assertEquals(2, savedRows.size)
+        assertEquals(malformed, savedRows.getCompound(1))
+        assertEquals(listOf(next.id), DeathTraceSavedData.load(reserialized).echoesAfter(0).map { it.id })
+    }
+
+    @Test
+    fun `return history counts only nearby other-owned deaths strictly after the saved tick`() {
+        val viewer = UUID(1, 1)
+        val other = UUID(1, 2)
+        val wanted = pool(other, 11).copy(x = -96.0)
+        val exactTick = pool(other, 10)
+        val mine = pool(viewer, 12)
+        val far = pool(other, 500).copy(z = 96.01)
+        val store = DeathTraceSavedData()
+        for (record in listOf(wanted, exactTick, mine, far)) {
+            store.addPool(record, 4)
+            store.addEcho(echo(record.ownerId, record, record.createdAt).copy(x = record.x, z = record.z), 4, 4)
+        }
+        assertEquals(1 to 1, com.goodcontent.footprintsanddeathechoes.api.ReturnSummaryApi.recentOtherDeaths(store, viewer, 0.0, 0.0, 10))
+    }
+
+    @Test
+    fun `late echo from an older death never evicts newer other-owner deaths even after reload`() {
+        val a = UUID(1, 1)
+        val b = UUID(1, 2)
+        val newest = echo(a, pool(a, 30), 30).copy(id = UUID(4, 4))
+        val older = echo(b, pool(b, 10), 10)
+        val tied = echo(b, pool(b, 30), 30).copy(id = UUID(4, 3))
+        val store = DeathTraceSavedData().apply { addEcho(newest, 1, 1); addEcho(older, 1, 1) }
+        assertEquals(listOf(newest.id), store.echoesAfter(0).map { it.id })
+        val restored = DeathTraceSavedData.load(store.save(CompoundTag()))
+        restored.addEcho(tied, 1, 1)
+        assertEquals(listOf(newest.id), restored.echoesAfter(0).map { it.id })
+        val reverseOrder = DeathTraceSavedData().apply { addEcho(tied, 1, 1); addEcho(newest, 1, 1) }
+        assertEquals(listOf(newest.id), reverseOrder.echoesAfter(0).map { it.id })
+    }
+
+    @Test
+    fun `independently restored duplicate echo bytes do not produce duplicate candidates`() {
+        val owner = UUID.randomUUID()
+        val one = echo(owner, pool(owner, 10), 10).copy(x = 1.0, z = 1.0)
+        val outside = echo(owner, pool(owner, 20), 20).copy(x = 100.0, z = 1.0)
+        val stored = DeathTraceSavedData().apply {
+            addEcho(one, 2, 2)
+            addEcho(outside, 2, 2)
+        }.save(CompoundTag())
+        val rows = stored.getList("echoes", net.minecraft.nbt.Tag.TAG_COMPOUND.toInt())
+        rows.add(rows.getCompound(0).copy())
+        val restored = DeathTraceSavedData.load(stored)
+        assertEquals(2, restored.echoCount())
+        assertEquals(listOf(one.id), restored.echoesWithin(0.0, 1.0, 0.0, 1.0).map { it.id }) // chunk path
+        assertEquals(listOf(one.id), restored.echoesWithin(-1_000_000.0, 1.0, 0.0, 1.0).map { it.id }) // linear path
+    }
+
+    @Test
     fun `death history temporal indexes stay strict through replacement retention and reload`() {
         val owner = UUID.randomUUID()
         val data = DeathTraceSavedData()

@@ -119,6 +119,64 @@ class Gate3SourceTest {
         assertFalse(secondPass.complete)
     }
 
+    @Test fun footTraceInvalidationDoesNotInvalidateAnAnnotationPin() {
+        val at = BlockPos(1, 64, 1)
+        val actor = UUID(91, 92)
+        val state = TraceShardState().apply {
+            putAnnotation(TraceAnnotation(UUID(12, 13), "note", "", 0xffffff, at, at, GLOBAL_TEAM, 1, actor))
+        }
+        val read: (Int, Int) -> ShardRead<TraceShardState> = { x, z ->
+            if (x == 0 && z == 0) ShardRead.Present(state) else ShardRead.Absent
+        }
+        val selection = TraceMetadataSelection(BlockPos.ZERO, 2, 1, emptySet(), 16, 0, 256)
+        val budget = TraceStreamBudget()
+        budget.beginTick(1)
+        assertTrue(selection.advance(read, budget, actor))
+        selection.beginValidation(2)
+        state.invalidateGuidance() // a support erase affects route geometry, not the note or seen revision
+        state.markDirty()
+        budget.beginTick(2)
+        assertTrue(selection.advance(read, budget, actor))
+        selection.beginValidation(3)
+        state.invalidateAnnotationViews()
+        budget.beginTick(3)
+        assertFalse(selection.advance(read, budget, actor))
+        assertTrue(selection.invalidated)
+    }
+
+    @Test fun metadataRejectsAReplacementCursorAndMaterializesTheSelectionOnce() {
+        val owner = UUID(90, 91)
+        val at = BlockPos(1, 64, 1)
+        val a = TraceAnnotation(UUID(11, 1), "first", "", 0xffffff, at, at, GLOBAL_TEAM, 1, owner)
+        val b = TraceAnnotation(UUID(11, 2), "second", "", 0xffffff, at, at, GLOBAL_TEAM, 1, owner)
+        var state = TraceShardState().apply { putAnnotation(a); putAnnotation(b) }
+        val olderRevision = state.archiveRevision()
+        val read: (Int, Int) -> ShardRead<TraceShardState> = { x, z ->
+            if (x == 0 && z == 0) ShardRead.Present(state) else ShardRead.Absent
+        }
+        val budget = TraceStreamBudget()
+        val selection = TraceMetadataSelection(BlockPos.ZERO, 2, 1, emptySet(), 16, 0, 256)
+        val thin = TraceStreamLimits(tilesPerPlayerTick = 1, tilesServerTick = 1, recordsPerPlayerWindow = 1, recordsServerTick = 1)
+        budget.beginTick(0, thin)
+        assertFalse(selection.advance(read, budget, owner))
+        assertEquals(1, selection.progressStamp.record)
+        state = TraceShardState().apply { putAnnotation(b); putAnnotation(b.copy(id = UUID(11, 3))) }
+        assertEquals(olderRevision, state.archiveRevision(), "archive number alone cannot resume the previous ordinal")
+        budget.beginTick(5, thin)
+        assertFalse(selection.advance(read, budget, owner))
+        assertTrue(selection.invalidated)
+
+        val clean = TraceMetadataSelection(BlockPos.ZERO, 2, 1, emptySet(), 16, 0, 256)
+        budget.beginTick(6, TraceStreamLimits())
+        assertTrue(clean.advance(read, budget, owner))
+        val rows = clean.selected()
+        assertEquals(listOf(UUID(11, 2), UUID(11, 3)), rows.map { it.id })
+        clean.beginValidation(7)
+        budget.beginTick(7)
+        assertTrue(clean.advance(read, budget, owner))
+        assertSame(rows, clean.selected())
+    }
+
     @Test fun clientPublishesOnlyWholeRevisionAndKeepsLastConfirmedOnOutage() {
         TracesClientState.clearTraceTiles()
         val key = TraceTileKey(0, 0)
@@ -138,6 +196,31 @@ class Gate3SourceTest {
         assertEquals(listOf(mark(3), mark(4)), TracesClientState.visibleTraces())
         assertFalse(TracesClientState.traceTileStale(key))
         TracesClientState.clearTraceTiles()
+    }
+
+    @Test fun retainedTileSameRevisionCanRecoverUnlessNewerWorkIsKnown() {
+        com.goodcontent.footprintsanddeathechoes.config.TracesConfig.clientSpec.setConfig(
+            com.electronwill.nightconfig.core.CommentedConfig.inMemory())
+        val state = TracesClientState
+        state.clearTraceTiles()
+        try {
+            val key = TraceTileKey(0, 0)
+            state.beginTraceSubscription(31, dimension, 0)
+            assertTrue(state.acceptTraceTilePage(31, dimension, key, 1, 0, 1, listOf(mark(1))))
+            assertTrue(state.markTraceTileUnavailable(31, dimension, key))
+            assertTrue(state.acceptTraceTilePage(31, dimension, key, 1, 0, 1, listOf(mark(1))))
+            assertFalse(state.traceTileStale(key))
+            assertFalse(state.acceptTraceTilePage(31, dimension, key, 2, 0, 2, listOf(mark(2))))
+            for (n in 1..128) assertFalse(state.acceptTraceTilePage(31, dimension, TraceTileKey(n, 0), 1, 0, 2, emptyList()))
+            assertTrue(state.traceTileStale(key))
+            assertFalse(state.acceptTraceTilePage(31, dimension, key, 1, 0, 1, listOf(mark(1))))
+            assertEquals(listOf(mark(1)), state.visibleTraces())
+            assertFalse(state.acceptTraceTilePage(31, dimension, key, 2, 0, 2, listOf(mark(2))))
+            assertTrue(state.traceTileStale(key))
+            assertTrue(state.acceptTraceTilePage(31, dimension, key, 2, 1, 2, listOf(mark(3))))
+            assertFalse(state.traceTileStale(key))
+            assertEquals(listOf(mark(2), mark(3)), state.visibleTraces())
+        } finally { state.clearTraceTiles() }
     }
 
     @Test fun statusPacketRoundTripsAndPageEncodingIsMeasurable() {

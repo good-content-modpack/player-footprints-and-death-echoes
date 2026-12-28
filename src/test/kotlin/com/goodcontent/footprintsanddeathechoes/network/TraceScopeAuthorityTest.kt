@@ -55,6 +55,32 @@ class TraceScopeAuthorityTest {
         } finally { state.clearTraceTiles() }
     }
 
+    @Test fun metadataOnlyRefreshKeepsAdvertisedClipButEvictionRetiresIt() {
+        TracesConfig.clientSpec.setConfig(CommentedConfig.inMemory())
+        val state = TracesClientState
+        val clip = EchoClip(EchoEncoding.GEOMETRY, 20, intArrayOf(0, 1),
+            listOf(EchoFrame(EchoRoot(0f, 0f, 0f, 0f, 0f), floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f))))
+        val echo = VisibleDeathEchoDto(UUID.randomUUID().toString(), "Actor", 0.5, 64.0, 0.5, 1, ByteArray(0))
+        val payload = TraceQueryResponsePacket(emptyList(), emptyList(), deathEchoes = listOf(echo),
+            subscriptionGeneration = 27, dimension = oldLevel)
+        val delivery = DeathEchoClipPacket(27, oldLevel, echo.id, 1, EchoClipCodec.encodeQuantized(clip))
+        state.clearTraceTiles()
+        try {
+            assertTrue(state.beginTraceSubscription(27, oldLevel, 0, nowMillis = 1, metadataConfirmed = false))
+            assertFalse(state.subscriptionFresh(oldLevel, 1))
+            assertFalse(state.acceptDeathEchoClip(delivery))
+            state.acceptNetworkPayload(payload)
+            assertTrue(state.visibleDeathEchoes().isEmpty())
+            assertFalse(state.acceptDeathEchoClip(delivery.copy(generation = 26)))
+            assertTrue(state.acceptDeathEchoClip(delivery))
+            assertFalse(state.acceptDeathEchoClip(delivery))
+            repeat(4) { state.acceptNetworkPayload(payload); assertEquals(1, state.visibleDeathEchoes().size) }
+            state.acceptNetworkPayload(payload.copy(deathEchoes = emptyList()))
+            assertTrue(state.visibleDeathEchoes().isEmpty())
+            assertFalse(state.acceptDeathEchoClip(delivery))
+        } finally { state.clearTraceTiles() }
+    }
+
     @Test fun unchangedAndEmptySnapshotsAreReissuedAfterReadOutage() {
         TracesConfig.clientSpec.setConfig(CommentedConfig.inMemory())
         val state = TracesClientState

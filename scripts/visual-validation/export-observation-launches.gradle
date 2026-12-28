@@ -1,6 +1,40 @@
 // Nonshipping: export ForgeGradle's prepared JavaExec commands so a disposable dedicated server
 // and real client can run concurrently without holding the same project's Gradle task lock.
 import groovy.json.JsonOutput
+import org.gradle.api.GradleException
+
+class ObservationLaunchOptions {
+    static List cloneClient(List original, String name, String directory) {
+        def command = new ArrayList(original)
+        setOption(command, '--gameDir', directory)
+        setOption(command, '--username', name)
+        setOption(command, '--uuid', UUID.nameUUIDFromBytes(('OfflinePlayer:' + name).getBytes('UTF-8')).toString())
+        return command
+    }
+
+    static void setOption(List command, String option, String value) {
+        def indexes = (0..<command.size()).findAll { command[it] == option || command[it].startsWith(option + '=') }
+        if (indexes.size() > 1) throw new GradleException("duplicate client launch option ${option}")
+        if (indexes.isEmpty()) command.addAll([option, value])
+        else {
+            int index = indexes[0]
+            if (command[index] == option) {
+                if (index + 1 >= command.size() || command[index + 1].isBlank() || command[index + 1].startsWith('-'))
+                    throw new GradleException("missing client launch argument ${option}")
+                command[index + 1] = value
+            } else {
+                def previous = command[index].substring(option.length() + 1)
+                if (previous.isBlank() || previous.startsWith('-')) throw new GradleException("invalid client launch argument ${option}")
+                command[index] = option
+                command.add(index + 1, value)
+            }
+        }
+    }
+
+    static List argv(String java, List allJvmArgs, String classpath, String mainClass, List arguments) {
+        return [java] + allJvmArgs + ['-cp', classpath, mainClass] + arguments
+    }
+}
 
 gradle.projectsEvaluated {
     def project = gradle.rootProject
@@ -31,8 +65,8 @@ gradle.projectsEvaluated {
                 config.properties.each { key, value -> launch.systemProperty(key, config.replace(tokens, value)) }
                 config.allSources.each { launch.classpath(it.runtimeClasspath) }
                 def java = launch.javaLauncher.get().executablePath.asFile.absolutePath
-                def providedJvmArgs = launch.jvmArgumentProviders.collectMany { it.asArguments().toList() }
-                def command = [java] + launch.jvmArgs + launch.allJvmArgs + providedJvmArgs + ['-cp', launch.classpath.asPath, launch.mainClass.get()] + launch.args
+                // allJvmArgs already includes configured arguments AND evaluated providers in Gradle 8.8.
+                def command = ObservationLaunchOptions.argv(java, launch.allJvmArgs, launch.classpath.asPath, launch.mainClass.get(), launch.args)
                 assert command.contains('-Xmx2G') : 'missing native memory bound'
                 assert command.any { it.contains('java.lang.invoke=cpw.mods.securejarhandler') } : 'missing Forge module opens'
                 // JavaExec inherits the entire Gradle environment. Only carry the Forge binding
@@ -47,23 +81,17 @@ gradle.projectsEvaluated {
             }
             if (project.providers.gradleProperty('tracesTwoClients').orNull == 'true') {
                 def cloneClient = { original, name, directory ->
-                    def command = new ArrayList(original.command)
-                    def replaceOption = { option, value ->
-                        def index = command.indexOf(option)
-                        assert index >= 0 && index + 1 < command.size() : "native client launch missing ${option}; refusing to guess"
-                        command[index + 1] = value
-                    }
-                    replaceOption('--gameDir', new File(root, directory).absolutePath)
-                    replaceOption('--username', name)
-                    // Offline accounts must be distinct; never reuse the first client's UUID.
-                    def uuidIndex = command.indexOf('--uuid')
-                    if (uuidIndex >= 0) command[uuidIndex + 1] = java.util.UUID.nameUUIDFromBytes(('OfflinePlayer:' + name).bytes).toString()
-                    [command: command, cwd: new File(root, directory).absolutePath,
+                    def cwd = new File(root, directory).absolutePath
+                    [command: ObservationLaunchOptions.cloneClient(original.command, name, cwd), cwd: cwd,
                      environment: new LinkedHashMap(original.environment)]
                 }
-                specs.runClientA = cloneClient(specs.runClient, 'TracesAlice', 'client-a')
-                specs.runClientB = cloneClient(specs.runClient, 'TracesBob', 'client-b')
-                // The old one-client spec is retained for the existing observation runner.
+                def supervised = specs.remove('runServer')
+                if (supervised.command.findAll { it == '-Dtraces.observationFixture' || it.startsWith('-Dtraces.observationFixture=') } !=
+                        ['-Dtraces.observationFixture=false']) throw new GradleException('Two-client server must not seed the observer fixture')
+                specs.runServerTwoClients = supervised
+                def base = specs.remove('runClient')
+                specs.runClientA = cloneClient(base, 'TracesAlice', 'client-a')
+                specs.runClientB = cloneClient(base, 'TracesBob', 'client-b')
             }
             def output = new File(root, 'launches.json')
             java.nio.file.Files.writeString(output.toPath(), JsonOutput.prettyPrint(JsonOutput.toJson(specs)) + '\n',

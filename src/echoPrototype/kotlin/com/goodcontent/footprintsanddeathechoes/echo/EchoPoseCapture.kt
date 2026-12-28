@@ -15,7 +15,7 @@ import net.minecraftforge.eventbus.api.EventPriority
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import kotlin.math.PI
 
-internal data class CapturedPose(val boneChannels: FloatArray, val geometry: GeometrySnapshot)
+data class CapturedPose(val boneChannels: FloatArray, val geometry: GeometrySnapshot?)
 
 internal object EchoPoseCapture {
     private var activePlayer: AbstractClientPlayer? = null
@@ -31,7 +31,7 @@ internal object EchoPoseCapture {
             val bodyYaw = degreesLerp(partialTick, player.yBodyRotO, player.yBodyRot)
             renderer.render(player, bodyYaw, partialTick, PoseStack(), source, FULL_BRIGHT)
             val bones = capturedBones ?: return null
-            CapturedPose(bones, source.snapshot())
+            validatedPrototypePose(bones, source::snapshot)
         } finally {
             activePlayer = null
             capturedBones = null

@@ -51,6 +51,100 @@ class SavedAuthorityRegressionTest {
         originals.forEach { (path, original) -> assertArrayEquals(original, Files.readAllBytes(path)) }
     }
 
+    @Test fun unchangedArenaUsesItsValidatedIndexAndFaultsDoNotAdvanceIt() {
+        var scans = 0
+        assertEquals(0, ArenaDuelArchiveApi.appendAt(directory, byteArrayOf(1), onDiscovery = { scans++ }))
+        assertEquals(1, ArenaDuelArchiveApi.appendAt(directory, byteArrayOf(2), onDiscovery = { scans++ }))
+        assertEquals(1, scans)
+        val fault = IOException("injected arena install failure")
+        val observed = assertThrows(IOException::class.java) {
+            ArenaDuelArchiveApi.appendAt(directory, byteArrayOf(3), beforeInstall = { throw fault })
+        }
+        assertSame(fault, observed)
+        assertFalse(Files.list(directory).use { paths -> paths.anyMatch { it.toString().endsWith(".pending") } })
+        assertEquals(2, ArenaDuelArchiveApi.slotCount(directory))
+        assertArrayEquals(byteArrayOf(1), ArenaDuelArchiveApi.getAt(directory, 0))
+        assertArrayEquals(byteArrayOf(2), ArenaDuelArchiveApi.getAt(directory, 1))
+        ArenaDuelArchiveApi.invalidate(directory)
+        assertEquals(2, ArenaDuelArchiveApi.appendAt(directory, byteArrayOf(3), onDiscovery = { scans++ }))
+        assertEquals(2, scans)
+    }
+
+    @Test fun malformedDeathClipCannotTurnAValidNeighborIntoAWritablePartialArchive() {
+        SharedConstants.tryDetectVersion()
+        val poolId = UUID.randomUUID()
+        val owner = UUID.randomUUID()
+        val pool = com.goodcontent.footprintsanddeathechoes.domain.BloodPoolRecord(poolId, owner, "Architect", 0.0, 0.0, 0.0, 0, "")
+        val saved = DeathTraceSavedData().apply { addPool(pool, 2) }.save(CompoundTag())
+        val badEcho = CompoundTag().apply {
+            putUUID("id", UUID.randomUUID()); putUUID("pool", poolId); putUUID("owner", owner); putString("name", "Architect")
+            putDouble("x", 0.0); putDouble("y", 0.0); putDouble("z", 0.0); putLong("created", 0); putByteArray("clip", byteArrayOf(0))
+        }
+        saved.getList("echoes", net.minecraft.nbt.Tag.TAG_COMPOUND.toInt()).add(badEcho)
+        val path = directory.resolve("death.dat")
+        NbtIo.writeCompressed(CompoundTag().apply {
+            putInt("DataVersion", SharedConstants.getCurrentVersion().dataVersion.version)
+            put("data", saved)
+        }, path.toFile())
+        val before = Files.readAllBytes(path)
+        val storage = DimensionDataStorage(directory.toFile(), DataFixers.getDataFixer())
+        assertThrows(TraceReadUnavailableException::class.java) {
+            TraceSavedDataAuthority.get(storage, directory, "death", DeathTraceSavedData::load) { error("registered unsafe state") }
+        }
+        storage.save()
+        assertArrayEquals(before, Files.readAllBytes(path))
+    }
+
+    @Test fun exactDeathDuplicatesCanonicalizeButMissingCoordinatesAndConflictingIdsReject() {
+        val pool = com.goodcontent.footprintsanddeathechoes.domain.BloodPoolRecord(UUID.randomUUID(), UUID.randomUUID(),
+            "Architect", 0.0, 0.0, 0.0, 0, "")
+        val saved = DeathTraceSavedData().apply { addPool(pool, 2) }.save(CompoundTag())
+        val rows = saved.getList("pools", net.minecraft.nbt.Tag.TAG_COMPOUND.toInt())
+        rows.add(rows.getCompound(0).copy())
+        val loaded = DeathTraceSavedData.load(saved)
+        assertEquals(listOf(pool), loaded.poolsWithin(-1.0, 1.0, -1.0, 1.0))
+        loaded.addPool(pool.copy(id = UUID.randomUUID(), x = 32.0, createdAt = 1), 1)
+        assertEquals(1, loaded.poolCount())
+        assertTrue(loaded.poolsWithin(-1.0, 1.0, -1.0, 1.0).isEmpty())
+        rows.getCompound(1).putDouble("x", 12.0)
+        assertThrows(IllegalArgumentException::class.java) { DeathTraceSavedData.load(saved) }
+        rows.removeAt(1)
+        rows.getCompound(0).remove("x")
+        assertThrows(IllegalArgumentException::class.java) { DeathTraceSavedData.load(saved) }
+    }
+
+    @Test fun malformedDuplicateCannotReplaceAnOwnedUpdateTimestamp() {
+        val id = UUID(11, 22)
+        val index = AnnotationUpdateIndex().apply { touch(id, 99) }
+        val before = index.save(CompoundTag())
+        val invalid = before.copy()
+        invalid.getList("entries", net.minecraft.nbt.Tag.TAG_COMPOUND.toInt()).add(CompoundTag().apply {
+            putUUID("id", id)
+            putInt("time", 0)
+        })
+        assertThrows(IllegalArgumentException::class.java) { AnnotationUpdateIndex.load(invalid) }
+        assertEquals(99L, AnnotationUpdateIndex.load(before).updatedAt(id))
+        assertFalse(AnnotationUpdateIndex.load(before).isDirty)
+    }
+
+    @Test fun arenaNamesStayCanonicalWhenTheFormatLocaleChanges() {
+        val original = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT)
+        try {
+            java.util.Locale.setDefault(java.util.Locale.Category.FORMAT, java.util.Locale.forLanguageTag("ar-EG"))
+            val localized = "%020d.nbt".format(0)
+            assertNotEquals("00000000000000000000.nbt", localized)
+            Files.write(directory.resolve(localized), byteArrayOf(12))
+            assertEquals(1, ArenaDuelArchiveApi.appendAt(directory, byteArrayOf(34)))
+            assertTrue(Files.exists(directory.resolve("00000000000000000001.nbt")))
+            java.util.Locale.setDefault(java.util.Locale.Category.FORMAT, java.util.Locale.ROOT)
+            ArenaDuelArchiveApi.invalidate(directory)
+            assertEquals(2, ArenaDuelArchiveApi.slotCount(directory))
+            assertArrayEquals(byteArrayOf(12), ArenaDuelArchiveApi.getAt(directory, 0))
+            assertArrayEquals(byteArrayOf(34), ArenaDuelArchiveApi.getAt(directory, 1))
+            assertTrue(Files.exists(directory.resolve(localized)))
+        } finally { java.util.Locale.setDefault(java.util.Locale.Category.FORMAT, original) }
+    }
+
     @Test fun arenaAppendNeverReusesAnInteriorGapAndReadsLegacyDigits() {
         fun name(index: Int) = index.toString().padStart(20, '0') + ".nbt"
         val first = directory.resolve(name(0))

@@ -27,10 +27,11 @@ import java.util.UUID
 @Mod.EventBusSubscriber(modid = "footprints_and_death_echoes")
 object TraceObservationNativeServer {
     private val log = LogUtils.getLogger()
+    private val seeded = java.util.Collections.newSetFromMap(java.util.WeakHashMap<net.minecraft.server.MinecraftServer, Boolean>())
     @SubscribeEvent @JvmStatic fun login(event: PlayerEvent.PlayerLoggedInEvent) {
         val player = event.entity as? ServerPlayer ?: return
         val level = player.serverLevel()
-        if (!ObservationFixtureGuard.allows(level)) return
+        if (!ObservationFixtureGuard.allows(level) || !seeded.add(player.server)) return
         for (x in -4..14) for (z in -10..2) {
             level.setBlockAndUpdate(BlockPos(x, 100, z), Blocks.SMOOTH_STONE.defaultBlockState())
             for (y in 101..105) level.setBlockAndUpdate(BlockPos(x, y, z), Blocks.AIR.defaultBlockState())
@@ -44,8 +45,10 @@ object TraceObservationNativeServer {
             val point = Vec3(0.5 + index * 3, 101.0, -3.0)
             val surface = checkNotNull(TraceSupportResolver.resolve(level, point, 4))
             check(TracesMod.getRuntime(player.server).storage(level).addFootTrace(FootTrace(
-                UUID.randomUUID(), level.dimension().location().toString(), surface.position.x, surface.position.y, surface.position.z,
-                0f, MovementClass.WALK, 1f, UUID.randomUUID(), 0, level.gameTime, level.gameTime, true, id, support = surface.support)))
+                UUID.nameUUIDFromBytes("traces-single-observer-footprint:$index".toByteArray()),
+                level.dimension().location().toString(), surface.position.x, surface.position.y, surface.position.z,
+                0f, MovementClass.WALK, 1f, UUID.nameUUIDFromBytes("traces-single-observer-sequence:$index".toByteArray()),
+                0, level.gameTime, level.gameTime, true, id, support = surface.support)))
         }
         player.teleportTo(level, 0.5, 101.0, -6.5, 0f, 25f)
         log.info("TRACE_OBSERVATION_FIXTURE server_seeded profiles=2 unresolved=1 own=1 observer={}", player.scoreboardName)

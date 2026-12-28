@@ -101,14 +101,20 @@ object DeathEchoRecorder {
         return encodeAnnotation(session.snapshot(), ClipAnchor.END, trim = false)
     }
 
-    fun captureSelectedEmote(complete: (ByteArray) -> Unit, fail: (Throwable) -> Unit) {
-        require(observeClientContext(Minecraft.getInstance())) { "no connected rendering session" }
-        session.beginSelection({ frames -> runCatching { encodeAnnotation(frames, ClipAnchor.START, trim = true) }.fold(complete, fail) }, fail)
+    fun captureSelectedEmote(startEmote: () -> Unit, complete: (ByteArray) -> Unit, fail: (Throwable) -> Unit) {
+        val mc = Minecraft.getInstance()
+        require(observeClientContext(mc)) { "no connected rendering session" }
+        val now = checkNotNull(mc.level).gameTime
+        session.beginSelection(now, { frames -> runCatching { encodeAnnotation(frames, ClipAnchor.START, trim = true) }.fold(complete, fail) }, fail, startEmote)
     }
 
     internal fun observeClientContext(mc: Minecraft): Boolean {
         if (!mc.isSameThread) return false
         return session.observe(mc.connection, mc.level, mc.player, mc.player?.isAlive == true)
+    }
+
+    internal fun clientTick(mc: Minecraft) {
+        if (observeClientContext(mc)) mc.level?.let { session.tick(it.gameTime) }
     }
 
     internal fun disconnect() {
@@ -137,7 +143,7 @@ object DeathEchoRecorder {
         capturedBones = null
         return try {
             val bodyYaw = lerpDegrees(partialTick, player.yBodyRotO, player.yBodyRot)
-            renderer.render(player, bodyYaw, partialTick, PoseStack(), CaptureBufferSource(), FULL_BRIGHT)
+            renderer.render(player, bodyYaw, partialTick, PoseStack(), PoseOnlyBufferSource(), FULL_BRIGHT)
             capturedBones
         } catch (error: RuntimeException) {
             log.debug("Could not sample rolling death echo pose", error)

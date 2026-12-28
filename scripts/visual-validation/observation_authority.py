@@ -1,6 +1,7 @@
 """Read-only preflight shared by both disposable observation runners."""
 import hashlib
 import re
+import shutil
 import stat
 from pathlib import Path
 from uuid import UUID
@@ -77,8 +78,12 @@ def validate_launch(spec, expected, server, root, port, two_clients=False):
         raise ValueError("expected exported Java argv")
     if any(spec["environment"].get(key) for key in JAVA_OPTION_ENV) or any(arg == "-Duser.dir" or arg.startswith("-Duser.dir=") for arg in command):
         raise ValueError("fixture forbids Java environment/working-directory overrides")
-    for key, expected_value in (("traces.observationFixture", "true"), ("traces.observationTwoClients", str(two_clients).lower())):
-        if [arg for arg in command if arg.startswith(f"-D{key}=")] != [f"-D{key}={expected_value}"]:
+    def exact_property(key, value):
+        return [arg for arg in command if arg == f"-D{key}" or arg.startswith(f"-D{key}=")] == [f"-D{key}={value}"]
+
+    fixture = str(not (two_clients and server)).lower()
+    for key, expected_value in (("traces.observationFixture", fixture), ("traces.observationTwoClients", str(two_clients).lower())):
+        if not exact_property(key, expected_value):
             raise ValueError("exported observation mode differs from the runner")
 
     def single_option(key, required):
@@ -92,12 +97,19 @@ def validate_launch(spec, expected, server, root, port, two_clients=False):
 
     if server:
         forbid("--world", "--universe", "--port", "--server", "--gameDir", "--pidFile")
-        if [arg for arg in command if arg.startswith("-Dtraces.observationFixtureRoot=")] != [f"-Dtraces.observationFixtureRoot={root}"]:
+        if not exact_property("traces.observationFixtureRoot", root):
             raise ValueError("exported server is not bound to this observation root")
     else:
         forbid("--server", "--port", "--quickPlaySingleplayer", "--quickPlayRealms", "--quickPlayPath")
         single_option("--gameDir", str(expected))
         single_option("--quickPlayMultiplayer", f"127.0.0.1:{port}")
+        if two_clients:
+            name = {"client-a": "TracesAlice", "client-b": "TracesBob"}.get(expected.name)
+            if name is None:
+                raise ValueError("unrecognized owned two-client launch identity")
+            offline_id = UUID(bytes=hashlib.md5(f"OfflinePlayer:{name}".encode(), usedforsecurity=False).digest(), version=3)
+            single_option("--username", name)
+            single_option("--uuid", str(offline_id))
 
 
 def marker_bytes(root, world_name, port):
@@ -132,9 +144,55 @@ def filesums(world):
     return result
 
 
+def capture_screenshot_baseline(directory):
+    info = attributes(directory)
+    if info is None:
+        return {}
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"screenshots directory is not owned: {directory}")
+    pictures = {}
+    for path in sorted(directory.glob("*.png")):
+        if not regular_file(path):
+            raise ValueError(f"aliased screenshot evidence: {path}")
+        sha = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                sha.update(chunk)
+        pictures[str(path)] = sha.hexdigest()
+    return pictures
+
+
+def stage_screenshots(directory, baseline):
+    return [path for path, checksum in capture_screenshot_baseline(directory).items() if baseline.get(path) != checksum]
+
+
+def retain_stage_screenshots(directory, baseline, destination):
+    changed = stage_screenshots(directory, baseline)
+    if not changed:
+        return []
+    destination.mkdir(exist_ok=False)
+    retained = []
+    for image in changed:
+        source = Path(image)
+        target = destination / source.name
+        if not regular_file(source):
+            raise ValueError(f"screenshot changed authority before retention: {source}")
+        with source.open("rb") as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        retained.append(str(target))
+    return retained
+
+
+def reserve_stage(reservation, artifacts):
+    if any(attributes(path) is not None for path in artifacts):
+        raise ValueError("cannot overwrite stage evidence; freeze a new attempt for a rerun")
+    with reservation.open("x", encoding="ascii") as stream:
+        stream.write("reserved observation stage\n")
+
+
 def verify_restart(world, receipt, launch_digest, source_manifest, properties_digest):
     if (receipt.get("status") != "evidence_only" or receipt.get("stage") != "initial" or receipt.get("serverExit") != 0
-            or receipt.get("launchSha256") != launch_digest or receipt.get("sourceManifest") != source_manifest
+            or receipt.get("cleanShutdown") is not True or receipt.get("launchSha256") != launch_digest or receipt.get("sourceManifest") != source_manifest
             or receipt.get("afterServerPropertiesSha256") != properties_digest or receipt.get("world") != str(world)):
         raise ValueError("restart requires this attempt's successful initial shutdown and exact launch identity")
     observed = filesums(world)

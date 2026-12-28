@@ -53,7 +53,7 @@ internal class TraceMetadataSelection(
         x * x + z * z
     }.thenBy { it.chunkX }.thenBy { it.chunkZ })
     private val ranked = TreeSet<MetadataNote>(metadataRankComparator(anchor, targets))
-    private data class Pin(val archiveRevision: Long, val guidanceRevision: Long,
+    private data class Pin(val archiveRevision: Long, val annotationRevision: Long,
                            val dirty: Boolean, val incarnation: WeakReference<TraceShardState>?)
     private val pins = ArrayList<Pin>(tiles.size)
     var pendingSinceTick: Long = startedTick
@@ -63,8 +63,7 @@ internal class TraceMetadataSelection(
     private var inspectedInTile = 0
     private var ordinal = 0L
     private var identity: WeakReference<TraceShardState>? = null
-    private var expectedRevision = 0L
-    private var expectedGuidanceRevision = 0L
+    private var expectedAnnotationRevision = 0L
     private var expectedArchiveRevision = 0L
     private var expectedDirty = false
     private var expectedCount = 0
@@ -72,9 +71,15 @@ internal class TraceMetadataSelection(
     var invalidated = false; private set
     internal val scanned: Boolean get() = tileIndex == tiles.size
     val complete: Boolean get() = scanned && validationIndex == pins.size
+    data class Progress(val tile: Int, val record: Int, val validation: Int)
+    val progressStamp: Progress get() = Progress(tileIndex, inspectedInTile, validationIndex)
     val reservedBytes: Long = capacity.toLong() * 1024L + tiles.size.toLong() * 64L
+    private var snapshot: List<MetadataNote>? = null
 
-    fun selected(): List<MetadataNote> { check(complete); return ranked.toList() }
+    fun selected(): List<MetadataNote> {
+        check(complete)
+        return snapshot ?: ranked.toList().also { snapshot = it }
+    }
     fun beginValidation(tick: Long) { check(complete); validationIndex = 0; pendingSinceTick = tick }
 
     private fun offerForSelection(note: MetadataNote) {
@@ -102,20 +107,17 @@ internal class TraceMetadataSelection(
                     val state = read.value
                     if (identity == null) {
                         identity = WeakReference(state)
-                        expectedRevision = state.tileRevision(tile.chunkX, tile.chunkZ)
-                        expectedGuidanceRevision = state.guidanceRevision()
+                        expectedAnnotationRevision = state.annotationRevision()
                         expectedArchiveRevision = state.archiveRevision()
                         expectedDirty = state.dirty
                         expectedCount = state.annotationTileCount(tile.chunkX, tile.chunkZ)
                     } else if (identity?.get() !== state && inspectedInTile == 0 && !expectedDirty && !state.dirty &&
                         state.archiveRevision() == expectedArchiveRevision &&
-                        state.tileRevision(tile.chunkX, tile.chunkZ) == expectedRevision &&
                         state.annotationTileCount(tile.chunkX, tile.chunkZ) == expectedCount) {
                         // No ordinal has been consumed yet; a reloaded identical immutable archive is safe.
                         identity = WeakReference(state)
-                        expectedGuidanceRevision = state.guidanceRevision()
-                    } else if (identity?.get() !== state || state.tileRevision(tile.chunkX, tile.chunkZ) != expectedRevision ||
-                        state.guidanceRevision() != expectedGuidanceRevision ||
+                        expectedAnnotationRevision = state.annotationRevision()
+                    } else if (identity?.get() !== state || state.annotationRevision() != expectedAnnotationRevision ||
                         state.annotationTileCount(tile.chunkX, tile.chunkZ) != expectedCount) {
                         invalidated = true
                         return false // caller restarts; no mixed shard incarnation or tile revision
@@ -131,7 +133,7 @@ internal class TraceMetadataSelection(
                             note.position.y !in minY..maxY || note.position.z !in minZ..maxZ) continue
                         offerForSelection(MetadataNote.from(note))
                     }
-                    pins.add(Pin(state.archiveRevision(), state.guidanceRevision(), state.dirty, WeakReference(state)))
+                    pins.add(Pin(state.archiveRevision(), state.annotationRevision(), state.dirty, WeakReference(state)))
                     finishTile()
                 }
                 else -> { unavailable = true; return false }
@@ -147,7 +149,7 @@ internal class TraceMetadataSelection(
                 is ShardRead.Present -> {
                     val state = read.value
                     if (pin.incarnation == null ||
-                        (pin.incarnation.get() === state && state.guidanceRevision() != pin.guidanceRevision) ||
+                        (pin.incarnation.get() === state && state.annotationRevision() != pin.annotationRevision) ||
                         (pin.incarnation.get() !== state &&
                             (state.archiveRevision() != pin.archiveRevision || state.dirty || pin.dirty))) {
                         invalidated = true; return false
@@ -165,8 +167,7 @@ internal class TraceMetadataSelection(
         inspectedInTile = 0
         ordinal = 0L
         identity = null
-        expectedRevision = 0L
-        expectedGuidanceRevision = 0L
+        expectedAnnotationRevision = 0L
         expectedArchiveRevision = 0L
         expectedDirty = false
         expectedCount = 0

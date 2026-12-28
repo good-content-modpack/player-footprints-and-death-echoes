@@ -6,6 +6,8 @@ import com.goodcontent.footprintsanddeathechoes.logic.CaptureService
 import com.goodcontent.footprintsanddeathechoes.logic.ErosionService
 import com.goodcontent.footprintsanddeathechoes.logic.GuidanceService
 import com.goodcontent.footprintsanddeathechoes.domain.validWorldPoint
+import com.goodcontent.footprintsanddeathechoes.storage.NoteMutationResult
+import com.goodcontent.footprintsanddeathechoes.storage.ShardRead
 import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import com.goodcontent.footprintsanddeathechoes.storage.drainArchiveBeforeShutdown
@@ -38,6 +40,11 @@ import net.minecraft.world.level.Level
 import com.goodcontent.footprintsanddeathechoes.logic.TraceSupportResolver
 import com.goodcontent.footprintsanddeathechoes.trace.TraceEpisodes
 
+internal class TraceFixturePrecondition(message: String) : IllegalStateException(message)
+private inline fun fixtureCheck(ok: Boolean, reason: () -> String) { if (!ok) throw TraceFixturePrecondition(reason()) }
+
+internal fun traceScheduleStart(tick: Int, dimensions: Int): Int = if (dimensions == 0) 0 else Math.floorMod(tick, dimensions)
+
 class TraceServerRuntime(val server: MinecraftServer) {
     private val log = LogUtils.getLogger()
     private val storages = ConcurrentHashMap<String, TraceStorageManager>()
@@ -50,6 +57,11 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private val pendingDeathCaptures = ConcurrentHashMap<UUID, PendingDeathCapture>()
     private val reportedDeathStoreOutages = mutableSetOf<String>()
     private val lastPlayerLocations = ConcurrentHashMap<UUID, PlayerLocation>()
+    private val visualSeed = VisualFixtureAdmission<ServerPlayer>(200)
+    private var visualTransitionBusy = false
+    private val visualAuthor = UUID.nameUUIDFromBytes("traces-visual-author-v11".toByteArray())
+    private val visualConnected = UUID.nameUUIDFromBytes("traces-visual-connected-v10".toByteArray())
+    private val visualDisconnected = UUID.nameUUIDFromBytes("traces-visual-disconnected-v10".toByteArray())
     /** One immutable archive I/O worker for every dimension in this server. */
     private val archiveIo = com.goodcontent.footprintsanddeathechoes.storage.TraceIoCoordinator { TracesConfig.common.saveQueueBytes.get().toLong() }
     private var stopping = false
@@ -80,23 +92,29 @@ class TraceServerRuntime(val server: MinecraftServer) {
         // Completion delivery is independent of slower persistence/recovery scheduling.
         storages.values.forEach { it.pollCompletions() }
         val levels = server.allLevels.toList().sortedBy { levelKey(it) }
+        val start = traceScheduleStart(tick, levels.size)
         var aggregateVisits = 4096
         for (index in levels.indices) {
-            val level = levels[(index + tick % levels.size) % levels.size]
+            val level = levels[(index + start) % levels.size]
             aggregateVisits -= storages[levelKey(level)]?.tickSummaries(aggregateVisits) ?: 0
         }
         var erosionVisits = ErosionService.MAX_RECORDS_PER_TICK
         for (index in levels.indices) {
-            val level = levels[(index + tick % levels.size) % levels.size]
+            val level = levels[(index + start) % levels.size]
             erosionVisits -= erosion(level).tick(level, tick, erosionVisits)
         }
         // One global visit allowance across dimensions and players; rotate the first level.
         var guidanceVisits = GuidanceService.MAX_VISITS_PER_SERVER_TICK
         for (index in levels.indices) {
-            val level = levels[(index + tick % levels.size) % levels.size]
+            val level = levels[(index + start) % levels.size]
             guidanceVisits -= guidance(level).tick(level, level.players(), tick, guidanceVisits)
             if (guidanceVisits <= 0) break
         }
+        visualSeed.poll(tick, ::ownsVisualPlayer, ::visualSeedReady,
+            { log.error("TRACES_VISUAL_SEED_FAILED archive unavailable before bounded deadline") }, { player ->
+                try { seedReadyVisualFixture(player.serverLevel(), player) }
+                catch (error: Exception) { log.error("TRACES_VISUAL_SEED_FAILED", error) }
+            })
         if (tick % 20 == 0) {
             pendingDeathCaptures.entries.removeIf { it.value.expired(server.tickCount) }
         }
@@ -110,11 +128,17 @@ class TraceServerRuntime(val server: MinecraftServer) {
             rejectedCaptures = frontiers.sumOf { it.rejectedCaptures },
             rejectedAnnotations = frontiers.sumOf { it.rejectedAnnotations },
             affectedShards = frontiers.flatMapTo(LinkedHashSet()) { it.affectedShards },
+            writeAdmissionPaused = frontiers.any { it.writeAdmissionPaused },
         )
         return StorageOutageStatus.format(combined)
     }
 
+    fun onPlayerTeleportIntent(player: ServerPlayer, from: Vec3, target: Vec3) {
+        captureServices[levelKey(player.serverLevel())]?.observeTeleport(player, from, target)
+    }
+
     fun onPlayerTick(player: ServerPlayer) {
+        guidance(player.serverLevel()).recordMotion(player)
         val emitted=capture(player.serverLevel()).onPlayerTick(player)
         capturedCounter.addAndGet(emitted.toLong())
         if(emitted>0)TraceEpisodes.traceCommitted(player)
@@ -125,14 +149,16 @@ class TraceServerRuntime(val server: MinecraftServer) {
     fun capturedCount(): Long = capturedCounter.get()
 
     fun preparePlayerCaptureFixture(level: ServerLevel, player: ServerPlayer) {
-        check(TraceVisualFixtureGuard.allows(level)) { "Capture preparation requires an owned disposable visual fixture" }
-        buildVisualScene(level)
+        check(TraceVisualFixtureGuard.allows(level) && !visualTransitionBusy) { "Capture preparation requires an idle owned visual fixture" }
         val min = BlockPos(-20, level.minBuildHeight, -24)
         val max = BlockPos(20, level.maxBuildHeight - 1, 24)
         val store = storage(level)
+        store.queryAnnotations(min, max) // verify every affected shard before touching the scene or actor
+        visualPrior(store, visualConnected); visualPrior(store, visualDisconnected)
+        buildVisualScene(level)
         val removed = store.removeFootTraces(min, max)
-        stageVisualDeletion(store, UUID.nameUUIDFromBytes("traces-visual-connected-v10".toByteArray()))
-        stageVisualDeletion(store, UUID.nameUUIDFromBytes("traces-visual-disconnected-v10".toByteArray()))
+        stageVisualDeletion(store, visualConnected)
+        stageVisualDeletion(store, visualDisconnected)
         capture(level).onDimensionTeleport(player)
         capturedCounter.set(0)
         player.teleportTo(level, 0.5, 101.0, 4.5, 0.0f, 25.0f)
@@ -151,7 +177,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
         ).filter { it.sourcePlayerInternal == player.uuid }
         val sequence = traces.groupBy { it.sequenceId }.values.maxByOrNull { it.size }
             ?.sortedBy { it.sequenceIndex }.orEmpty()
-        check(sequence.size >= 6) { "player capture produced only ${sequence.size} footprints" }
+        fixtureCheck(sequence.size >= 6) { "Player capture produced only ${sequence.size} footprints; record a longer sample" }
         val pairs = sequence.zipWithNext()
         val spacings = pairs.map { (a, b) -> kotlin.math.hypot(b.x - a.x, b.z - a.z) }
         val backwardPairs = pairs.count { (a, b) ->
@@ -172,10 +198,10 @@ class TraceServerRuntime(val server: MinecraftServer) {
             "TRACES_PLAYER_CAPTURE_MEASURED captured={} sequence={} backwardPairs={} diagonalPairs={} yaws={} nonOrthogonalYaws={} minSpacing={} maxSpacing={}",
             capturedCounter.get(), sequence.size, backwardPairs, diagonalPairs, distinctYaws, nonOrthogonalYaws, spacings.min(), spacings.max(),
         )
-        check(backwardPairs > 0) { "player capture has no backward movement" }
-        check(diagonalPairs > 0) { "player capture has no diagonal movement" }
-        check(distinctYaws.size >= 4 && nonOrthogonalYaws.size >= 3) { "player capture did not preserve precise yaw: $distinctYaws" }
-        check(spacings.all { it in 0.60..0.752 }) { "player capture spacing drifted: $spacings" }
+        fixtureCheck(backwardPairs > 0) { "player capture has no backward movement" }
+        fixtureCheck(diagonalPairs > 0) { "player capture has no diagonal movement" }
+        fixtureCheck(distinctYaws.size >= 4 && nonOrthogonalYaws.size >= 3) { "player capture did not preserve precise yaw: $distinctYaws" }
+        fixtureCheck(spacings.all { it in 0.60..0.752 }) { "player capture spacing drifted: $spacings" }
         log.info(
             "TRACES_PLAYER_CAPTURE_VERIFIED captured={} sequence={} backwardPairs={} diagonalPairs={} yaws={} nonOrthogonalYaws={} minSpacing={} maxSpacing={}",
             capturedCounter.get(), sequence.size, backwardPairs, diagonalPairs, distinctYaws, nonOrthogonalYaws, spacings.min(), spacings.max(),
@@ -186,8 +212,8 @@ class TraceServerRuntime(val server: MinecraftServer) {
 
     fun onChunkUnloaded(level: ServerLevel, x: Int, z: Int) { erosionServices[levelKey(level)]?.onChunkUnloaded(x, z) }
 
-    fun onFluidPlaced(level: ServerLevel, blockPos: BlockPos) {
-        erosion(level).onFluidTick(blockPos)
+    fun onFluidPlaced(level: ServerLevel, pos: BlockPos, expected: net.minecraft.world.level.block.state.BlockState) {
+        erosion(level).onFluidPlacement(pos, expected, level.gameTime)
     }
 
     fun onPlayerLogin(player: ServerPlayer) {
@@ -196,6 +222,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
     }
 
     fun onPlayerLogout(player: ServerPlayer) {
+        visualSeed.cancel(player)
         addLifecycleMarker(player.serverLevel(), player, TraceKind.DEPARTURE, player.position(), player.yRot)
         val prior = lastPlayerLocations.remove(player.uuid)
         pendingDeathCaptures.entries.removeIf { it.value.playerId == player.uuid }
@@ -223,7 +250,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private fun clearPlayerTransition(player: ServerPlayer, vararg previousKeys: String?) {
         (previousKeys.filterNotNull() + levelKey(player.serverLevel())).distinct().forEach { key ->
             captureServices[key]?.onDimensionTeleport(player)
-            guidanceServices[key]?.clearProgress(player)
+            guidanceServices[key]?.resetPlayerObservation(player)
         }
     }
 
@@ -316,30 +343,33 @@ class TraceServerRuntime(val server: MinecraftServer) {
     }
 
     fun acceptDeathEcho(player: ServerPlayer, packet: DeathEchoSubmitPacket): DeathEchoRecord {
-        val pending = pendingDeathCaptures[packet.nonce]
-            ?: throw IllegalArgumentException("death echo request is absent or expired")
-        require(pending.playerId == player.uuid) { "death echo request belongs to another player" }
-        require(!pending.expired(server.tickCount)) { "death echo request expired" }
-        val clip = DeathEchoValidation.decodeSubmission(packet.encodedClip)
-        val level = server.allLevels.firstOrNull { it.dimension().location().toString() == pending.dimension }
-            ?: throw IllegalStateException("death echo dimension is no longer loaded")
-        val echo = DeathEchoRecord(
-            id = UUID.randomUUID(),
-            bloodPoolId = pending.bloodPoolId,
-            ownerId = player.uuid,
-            ownerName = player.scoreboardName.take(16),
-            x = pending.echoPosition.x,
-            y = pending.echoPosition.y,
-            z = pending.echoPosition.z,
-            createdAt = pending.createdAt,
-            encodedClip = packet.encodedClip.copyOf(),
-        )
-        val data = deathTraces(level)
-        require(pendingDeathCaptures.remove(packet.nonce, pending)) { "death echo request was already consumed" }
+        val (data, echo, evidence) = validateAndConsumeCapture(pendingDeathCaptures, packet.nonce) { pending ->
+            require(pending.playerId == player.uuid && server.playerList.getPlayer(player.uuid) === player) {
+                "death echo request belongs to another player session"
+            }
+            pending.requireFresh(server.tickCount)
+            val clip = DeathEchoValidation.decodeSubmission(packet.encodedClip)
+            val level = server.allLevels.firstOrNull { it.dimension().location().toString() == pending.dimension }
+                ?: throw IllegalStateException("death echo dimension is no longer loaded")
+            val record = DeathEchoRecord(
+                id = UUID.randomUUID(),
+                bloodPoolId = pending.bloodPoolId,
+                ownerId = player.uuid,
+                ownerName = player.scoreboardName.take(16),
+                x = pending.echoPosition.x,
+                y = pending.echoPosition.y,
+                z = pending.echoPosition.z,
+                createdAt = pending.createdAt,
+                encodedClip = packet.encodedClip.copyOf(),
+            )
+            val store = deathTraces(level)
+            store.requireEchoAdmission(record)
+            Triple(store, record, clip.frames.size to pending.dimension)
+        }
         data.addEcho(echo, config.maxDeathEchoes.get(), config.maxDeathEchoesPerPlayer.get())
         log.info(
             "TRACES_DEATH_ECHO_ACCEPTED player={} echo={} frames={} bytes={} dimension={}",
-            player.scoreboardName, echo.id, clip.frames.size, echo.encodedClip.size, pending.dimension,
+            player.scoreboardName, echo.id, evidence.first, echo.encodedClip.size, evidence.second,
         )
         return echo
     }
@@ -359,23 +389,46 @@ class TraceServerRuntime(val server: MinecraftServer) {
     fun prepareDeathTraceView(level: ServerLevel, player: ServerPlayer) {
         val latest = DeathTraceSavedData.get(level).poolsWithin(
             -30_000_001.0, 30_000_001.0, -30_000_001.0, 30_000_001.0,
-        ).maxByOrNull { it.createdAt } ?: throw IllegalStateException("no death pool exists")
+        ).maxByOrNull { it.createdAt } ?: throw TraceFixturePrecondition("No death pool exists in this disposable fixture yet")
         player.teleportTo(level, latest.x, latest.y + 0.02, latest.z - 8.0, 0f, 25f)
         log.info("TRACES_DEATH_VIEW pool={} camera={},{},{} yaw=0 pitch=25", latest.id, latest.x, latest.y + 0.02, latest.z - 8.0)
     }
 
     fun seedVisualFixture(level: ServerLevel, player: ServerPlayer) {
-        check(TraceVisualFixtureGuard.allows(level)) { "Visual seeding requires an owned disposable visual fixture" }
+        check(level === player.serverLevel() && ownsVisualPlayer(player)) { "Visual seeding requires an owned disposable visual fixture" }
+        visualSeed.schedule(player, tickCounter.get())
+    }
+
+    private fun ownsVisualPlayer(player: ServerPlayer): Boolean = !stopping &&
+        server.playerList.getPlayer(player.uuid) === player && TraceVisualFixtureGuard.allows(player.serverLevel())
+
+    private fun visualSeedReady(player: ServerPlayer): Boolean {
+        if (visualTransitionBusy) return false
+        val store = storage(player.serverLevel())
+        return try {
+            store.queryAnnotations(BlockPos(-20, 100, -20), BlockPos(20, 104, 20))
+            visualPrior(store, visualDisconnected)
+            true
+        } catch (_: TraceReadUnavailableException) { false }
+        catch (error: IllegalStateException) {
+            visualSeed.cancel(player)
+            log.error("TRACES_VISUAL_SEED_FAILED conflicting note ownership", error)
+            false
+        }
+    }
+
+    private fun seedReadyVisualFixture(level: ServerLevel, player: ServerPlayer) {
+        log.info("TRACES_VISUAL_SERVER_CONFIG devFixture={} maxDistance={} queue={} cache={}",
+            config.devVisualFixture.get(), config.maxRenderDistance.get(), config.saveQueueMax.get(), config.shardCacheSize.get())
         val store = storage(level)
-        val fixtureAuthor = UUID.nameUUIDFromBytes("traces-visual-author-v11".toByteArray())
-        val fixtureAnnotationId = UUID.nameUUIDFromBytes("traces-visual-disconnected-v10".toByteArray())
+        val prior = visualPrior(store, visualDisconnected)
         buildVisualScene(level)
         player.teleportTo(level, 0.5, 101.0, -7.5, 0.0f, 25.0f)
-        if (store.annotationById(fixtureAnnotationId) != null) {
+        if (prior != null) {
             val fixtureAnnotations = store.queryAnnotations(BlockPos(-20, 0, -20), BlockPos(20, 255, 20)).size
             log.info(
                 "TRACES_VISUAL_FIXTURE traces=persisted annotation={} nearbyAnnotations={} camera=0.5,101,-7.5 yaw=0 pitch=25",
-                fixtureAnnotationId,
+                visualDisconnected,
                 fixtureAnnotations,
             )
             return
@@ -425,61 +478,27 @@ class TraceServerRuntime(val server: MinecraftServer) {
                 ),
             )) acceptedTraces++
         }
-        val annotationPos = BlockPos(-6, 101, 8)
-        val acceptedAnnotation = stageVisualNote(store,
-            TraceAnnotation(
-                id = fixtureAnnotationId,
-                text = "Unlinked note",
-                icon = "pin",
-                color = 0xF2B84B,
-                position = annotationPos,
-                targetBlock = annotationPos.below(),
-                team = GLOBAL_TEAM,
-                revision = 1,
-                createdByInternal = fixtureAuthor,
-                encodedEcho = makeVisualAnnotationEcho(),
-            ),
-        )
-        if (!acceptedAnnotation) {
-            log.warn("TRACES_VISUAL_FIXTURE omitted annotation because trace storage is backpressured")
-        }
-        val fixtureAnnotations = store.queryAnnotations(BlockPos(-20, 0, -20), BlockPos(20, 255, 20)).size
-        log.info(
-            "TRACES_VISUAL_FIXTURE traces={} backward={} diagonal={} forward={} spacing=0.75 annotation={} nearbyAnnotations={} camera=0.5,101,-7.5 yaw=0 pitch=25",
-            acceptedTraces, 13, 8, 6, if (acceptedAnnotation) fixtureAnnotationId else "omitted", fixtureAnnotations,
-        )
         if (acceptedTraces != points.size) {
-            log.warn("TRACES_VISUAL_FIXTURE omitted {} trace(s) because trace storage is backpressured", points.size - acceptedTraces)
+            log.error("TRACES_VISUAL_SEED_FAILED omitted {} trace(s) because trace storage is backpressured", points.size - acceptedTraces)
+            return
+        }
+        val note = visualNote(visualDisconnected, prior)
+        visualTransitionBusy = true
+        commitVisualFixtureTransition(note, null, { ownsVisualPlayer(player) },
+            { done -> store.stageNote(UUID.randomUUID(), note.id, prior?.revision, note, done) },
+            { _, _ -> error("initial fixture seed does not retire a note") }) { success ->
+            visualTransitionBusy = false
+            if (success) log.info("TRACES_VISUAL_FIXTURE traces={} spacing=0.75 annotation={} revision={}",
+                acceptedTraces, note.id, note.revision)
+            else log.error("TRACES_VISUAL_SEED_FAILED initial note did not commit")
         }
     }
 
-    fun disconnectVisualFixture(level: ServerLevel, player: ServerPlayer) {
-        val store = storage(level)
-        val fixtureAuthor = UUID.nameUUIDFromBytes("traces-visual-author-v11".toByteArray())
-        val connected = UUID.nameUUIDFromBytes("traces-visual-connected-v10".toByteArray())
-        val disconnected = UUID.nameUUIDFromBytes("traces-visual-disconnected-v10".toByteArray())
-        stageVisualDeletion(store, connected)
-        if (store.annotationById(disconnected) == null) {
-            val pos = BlockPos(-6, 101, 8)
-            stageVisualNote(store,
-                TraceAnnotation(
-                    id = disconnected,
-                    text = "Unlinked note",
-                    icon = "pin",
-                    color = 0xF2B84B,
-                    position = pos,
-                    targetBlock = pos.below(),
-                    team = GLOBAL_TEAM,
-                    revision = 1,
-                    createdByInternal = fixtureAuthor,
-                    encodedEcho = makeVisualAnnotationEcho(),
-                ),
-            )
-        }
-        log.info("TRACES_VISUAL_DISCONNECTED annotation={}", disconnected)
-    }
+    fun disconnectVisualFixture(level: ServerLevel, player: ServerPlayer) =
+        transitionVisualFixture(level, player, visualDisconnected, visualConnected)
 
     fun occludeVisualFixture(level: ServerLevel) {
+        check(TraceVisualFixtureGuard.allows(level)) { "Occluder needs an owned disposable visual fixture" }
         for (x in -1..1) {
             for (y in 101..103) {
                 level.setBlockAndUpdate(BlockPos(x, y, 1), Blocks.STONE.defaultBlockState())
@@ -488,42 +507,62 @@ class TraceServerRuntime(val server: MinecraftServer) {
         log.info("TRACES_VISUAL_OCCLUDER x=-1..1 y=101..103 z=1")
     }
 
-    fun connectVisualFixture(level: ServerLevel, player: ServerPlayer) {
-        val store = storage(level)
-        val fixtureAuthor = UUID.nameUUIDFromBytes("traces-visual-author-v11".toByteArray())
-        val connected = UUID.nameUUIDFromBytes("traces-visual-connected-v10".toByteArray())
-        val disconnected = UUID.nameUUIDFromBytes("traces-visual-disconnected-v10".toByteArray())
-        stageVisualDeletion(store, disconnected)
-        stageVisualDeletion(store, connected)
-        val revision = level.gameTime.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-        val pos = BlockPos(3, 101, 9)
-        stageVisualNote(store,
-            TraceAnnotation(
-                id = connected,
-                text = "Trail workshop",
-                icon = "pin",
-                color = 0xF2B84B,
-                position = pos,
-                targetBlock = pos.below(),
-                team = GLOBAL_TEAM,
-                revision = revision,
-                createdByInternal = fixtureAuthor,
-                encodedEcho = makeVisualAnnotationEcho(),
-            ),
-        )
-        log.info("TRACES_VISUAL_CONNECTED annotation={} revision={}", connected, revision)
+    fun connectVisualFixture(level: ServerLevel, player: ServerPlayer) =
+        transitionVisualFixture(level, player, visualConnected, visualDisconnected)
+
+    private fun visualPosition(id: UUID) = when (id) {
+        visualConnected -> BlockPos(3, 101, 9)
+        visualDisconnected -> BlockPos(-6, 101, 8)
+        else -> error("Unknown visual fixture note")
     }
 
-    private fun stageVisualNote(store: TraceStorageManager, note: TraceAnnotation): Boolean {
-        val prior = try { store.annotationById(note.id) } catch (_: com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException) { return false }
-        val accepted = store.stageNote(UUID.randomUUID(), note.id, prior?.revision, note) { result ->
-            log.info("Visual fixture note {} publication: {}", note.id, result)
+    private fun visualPrior(store: TraceStorageManager, id: UUID): TraceAnnotation? {
+        val pos = visualPosition(id)
+        val current = when (val read = store.maintenanceTile(pos.x shr 4, pos.z shr 4)) {
+            ShardRead.Absent -> null
+            is ShardRead.Present -> read.value.annotationById(id)
+            else -> throw TraceReadUnavailableException(read)
         }
-        return accepted is com.goodcontent.footprintsanddeathechoes.storage.NoteMutationResult.Pending
+        check(current == null || (current.position == pos && current.targetBlock == pos.below() &&
+            current.createdByInternal == visualAuthor && current.team == GLOBAL_TEAM)) { "Fixture note conflicts with existing authority" }
+        return current
+    }
+
+    private fun visualNote(id: UUID, prior: TraceAnnotation?): TraceAnnotation {
+        val pos = visualPosition(id)
+        return TraceAnnotation(id = id, text = if (id == visualConnected) "Trail workshop" else "Unlinked note", icon = "pin",
+            color = 0xF2B84B, position = pos, targetBlock = pos.below(), team = GLOBAL_TEAM,
+            revision = nextFixtureRevision(prior), createdByInternal = visualAuthor, encodedEcho = makeVisualAnnotationEcho())
+    }
+
+    private fun transitionVisualFixture(level: ServerLevel, player: ServerPlayer, keep: UUID, remove: UUID) {
+        check(level === player.serverLevel() && ownsVisualPlayer(player)) { "Transition requires an owned disposable visual fixture" }
+        if (visualTransitionBusy) { log.warn("TRACES_VISUAL_TRANSITION_REFUSED publication already active"); return }
+        val store = storage(level)
+        val prior: TraceAnnotation?
+        val old: TraceAnnotation?
+        val proposed: TraceAnnotation
+        try {
+            prior = visualPrior(store, keep)
+            old = visualPrior(store, remove)
+            proposed = visualNote(keep, prior)
+        } catch (error: Exception) {
+            log.warn("TRACES_VISUAL_TRANSITION_REFUSED", error)
+            return
+        }
+        visualTransitionBusy = true
+        commitVisualFixtureTransition(proposed, old, { ownsVisualPlayer(player) && player.serverLevel() === level },
+            { done -> store.stageNote(UUID.randomUUID(), keep, prior?.revision, proposed, done) },
+            { retired, done -> store.stageNote(UUID.randomUUID(), retired.id, retired.revision, null, done) }) { success ->
+            visualTransitionBusy = false
+            if (!success) log.error("TRACES_VISUAL_TRANSITION_FAILED note={}", keep)
+            else if (keep == visualConnected) log.info("TRACES_VISUAL_CONNECTED annotation={} revision={}", keep, proposed.revision)
+            else log.info("TRACES_VISUAL_DISCONNECTED annotation={} revision={}", keep, proposed.revision)
+        }
     }
 
     private fun stageVisualDeletion(store: TraceStorageManager, id: UUID) {
-        val prior = try { store.annotationById(id) } catch (_: com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException) { return }
+        val prior = visualPrior(store, id)
         if (prior != null) store.stageNote(UUID.randomUUID(), id, prior.revision, null) { result ->
             log.info("Visual fixture deletion {} publication: {}", id, result)
         }
@@ -602,7 +641,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
         active.forEach { it.finishShutdown() }
     }
 
-    private data class PendingDeathCapture(
+    internal data class PendingDeathCapture(
         val playerId: UUID,
         val dimension: String,
         val bloodPoolId: UUID,
@@ -610,7 +649,10 @@ class TraceServerRuntime(val server: MinecraftServer) {
         val createdAt: Long,
         val captureTick: Int,
     ) {
+        // Both cleanup and admission use elapsed ticks modulo 2^32, never an absolute signed deadline.
         fun expired(now: Int): Boolean = (now - captureTick).toUInt() > DEATH_CAPTURE_TIMEOUT_TICKS.toUInt()
+
+        fun requireFresh(now: Int) = require(!expired(now)) { "death echo request expired" }
     }
 
     private data class PlayerLocation(

@@ -20,7 +20,24 @@ object AnnotationComponents {
         require(icon.isEmpty() || icon in icons) { "annotation icon is not supported" }
         require(icon.isEmpty() || color in colors.values) { "annotation color is not supported" }
         require(icon.isNotEmpty() || color == 0) { "annotation color requires an icon" }
-        require(text.isNotBlank() || icon.isNotEmpty() || hasEcho) { "annotation must contain text, an icon, or a gesture" }
+        require(icon.isNotEmpty() || hasEcho || visibleText(text)) { "annotation must contain visible text, an icon, or a gesture" }
+    }
+
+    // Submission validation only: previously stored annotation text is never normalized or removed.
+    private fun visibleText(text: String): Boolean {
+        var offset = 0
+        while (offset < text.length) {
+            if (text[offset] == '§') {
+                offset += 2 // the renderer consumes the next UTF-16 unit even for unknown formatting codes
+                continue
+            }
+            val point = text.codePointAt(offset)
+            offset += Character.charCount(point)
+            if (!Character.isWhitespace(point) && !Character.isSpaceChar(point) && !Character.isISOControl(point) &&
+                Character.getType(point) != Character.FORMAT.toInt() &&
+                point !in 0xFE00..0xFE0F && point !in 0xE0100..0xE01EF && point != 0x034F) return true
+        }
+        return false
     }
 }
 

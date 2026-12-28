@@ -4,7 +4,12 @@ import com.goodcontent.footprintsanddeathechoes.util.TraceShardId
 
 /** Pure server-thread ledger. Queue bytes, pinned dirty bytes, and read-result bytes are distinct. */
 internal class TraceAuthorityBudget {
-    companion object { const val MAX_SHARD_BYTES = 64L * 1024L * 1024L }
+    companion object {
+        const val MAX_SHARD_BYTES = 64L * 1024L * 1024L
+        const val MIN_QUEUE_BYTES = 2 * MAX_SHARD_BYTES
+    }
+    private data class Reservation(val bytes: Int, val note: Boolean)
+    private val reservations = mutableMapOf<Reservation, Int>()
     private val dirty = linkedMapOf<TraceShardId, Long>()
     private var dirtyBytes = 0L
     private var queueCount = 0
@@ -30,10 +35,14 @@ internal class TraceAuthorityBudget {
     fun releaseDirty(id: TraceShardId) = restoreDirty(id, null)
     fun dirtySnapshot(): Pair<Int, Long> = dirty.size to dirtyBytes
 
-    fun reserveQueue(bytes: Int, maxCount: Int, maxBytes: Long, note: Boolean = false, write: Boolean = false): Boolean {
+    fun reserveQueue(bytes: Int, maxCount: Int, maxBytes: Long, note: Boolean = false): Boolean {
         if (bytes < 0 || queueCount >= maxCount) return false
-        val ceiling = if (note || (write && pendingNotes > 0)) minOf(maxBytes, 64L * 1024L * 1024L) else maxBytes
+        // Once a note is admitted all ordinary readers and writers leave one worst-case
+        // reconciliation result's headroom, not just the snapshot writers.
+        val ceiling = if (note || pendingNotes > 0) maxBytes - MAX_SHARD_BYTES else maxBytes
         if (bytes.toLong() > ceiling - queueBytes) return false
+        val reservation = Reservation(bytes, note)
+        reservations[reservation] = (reservations[reservation] ?: 0) + 1
         queueCount++
         queueBytes += bytes
         if (note) pendingNotes++
@@ -52,18 +61,29 @@ internal class TraceAuthorityBudget {
         queueBytes -= bytes
     }
     fun releaseQueue(bytes: Int, note: Boolean = false) {
-        check(queueCount > 0 && bytes >= 0 && queueBytes >= bytes && (!note || pendingNotes > 0))
+        val reservation = Reservation(bytes, note)
+        check(queueCount > 0 && queueBytes - borrowedReadBytes >= bytes && (!note || pendingNotes > 0))
+        check(releaseReservation(reservation)) { "queue release does not own that reservation" }
         queueCount--
         queueBytes -= bytes
         if (note) pendingNotes--
     }
-    fun resizeQueue(reserved: Int, exact: Int, maxBytes: Long): Boolean {
+    fun resizeQueue(reserved: Int, exact: Int, maxBytes: Long, note: Boolean = false): Boolean {
         require(reserved >= 0 && exact >= 0)
-        if (exact <= reserved) { queueBytes -= reserved - exact; return true }
-        val ceiling = if (pendingNotes > 0) minOf(maxBytes, 64L * 1024L * 1024L) else maxBytes
+        val original = Reservation(reserved, note)
+        if (original !in reservations || queueBytes - borrowedReadBytes < reserved) return false
+        val ceiling = if (pendingNotes > 0) maxBytes - MAX_SHARD_BYTES else maxBytes
         val adjusted = queueBytes - reserved + exact
-        if (adjusted > ceiling || adjusted < 0) return false
+        if (adjusted < borrowedReadBytes || (exact > reserved && adjusted > ceiling)) return false
+        check(releaseReservation(original))
+        val resized = Reservation(exact, note)
+        reservations[resized] = (reservations[resized] ?: 0) + 1
         queueBytes = adjusted
+        return true
+    }
+    private fun releaseReservation(reservation: Reservation): Boolean {
+        val count = reservations[reservation] ?: return false
+        if (count == 1) reservations.remove(reservation) else reservations[reservation] = count - 1
         return true
     }
     fun queueSnapshot(): Pair<Int, Long> = queueCount to queueBytes

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+source "$ROOT/scripts/visual-validation/visual-safety.sh"
 PACK_ROOT="${TRACES_REFERENCE_PACK:-$ROOT/../../good-content-modpack}"
 if [[ "${TRACES_REUSE_VISUAL_RUN:-0}" == "1" ]]; then
   echo "Cannot reuse a shared visual save; each run owns a fresh disposable attempt" >&2
@@ -31,8 +32,7 @@ command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 || {
   exit 1
 }
 
-mkdir -p /tmp/.X11-unix
-chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+require_system_x11_socket /tmp/.X11-unix
 
 if [[ -n "${TRACES_XVFB_DISPLAY:-}" ]]; then
   DISPLAY_NUM="$TRACES_XVFB_DISPLAY"
@@ -90,6 +90,7 @@ if [[ "$SHADER_COMPAT" == "true" ]]; then
     "shaderPack=$SHADER_PACK" \
     'enableShaders=true' \
     >"$RUN/config/oculus.properties"
+  python3 -B scripts/visual-validation/shader_receipt.py "$RUN" "$OUT/shader-prepared-files.json"
 fi
 
 Xvfb "$DISPLAY_VALUE" -screen 0 1280x720x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 &
@@ -118,6 +119,12 @@ until [[ -f "$log" ]] && grep -q 'TRACES_VISUAL_FIXTURE' "$log" && grep -q "$rea
   sleep 1
 done
 
+grep -Fq 'TRACES_VISUAL_SERVER_CONFIG devFixture=true maxDistance=32 queue=64 cache=128' "$log" &&
+  grep -Fq 'TRACES_VISUAL_CLIENT_CONFIG diagnostics=true maxDistance=16 labelDistance=32 recency=20' "$log" || {
+    echo "loaded client/server fixture config differs from the expected settings" >&2
+    exit 1
+  }
+
 if [[ "$SHADER_COMPAT" == "true" ]]; then
   grep -Fq 'Using shaderpack: ComplementaryReimagined_r5.8.1.zip' "$log" || {
     echo "Oculus did not activate the expected Complementary shader pack" >&2
@@ -127,8 +134,10 @@ if [[ "$SHADER_COMPAT" == "true" ]]; then
 fi
 
 DISPLAY="$DISPLAY_VALUE" java -cp "$HELPER" VisualValidationCapture "$OUT" "$log"
-kill "$client_pid" 2>/dev/null || true
-wait "$client_pid" || true
+if ! wait_for_visual_exit "$client_pid" "${TRACES_VISUAL_SHUTDOWN_TIMEOUT:-90}"; then
+  echo "visual client did not complete a clean shutdown; artifacts retained without a manifest: $OUT" >&2
+  exit 1
+fi
 client_pid=""
 
 grep -E 'TRACES_VISUAL_(FIXTURE|READY|DISCONNECTED)|Trace query response' "$log" >"$OUT/readiness.log" || true
@@ -140,22 +149,20 @@ if grep -Eiq 'renderer fatal|vertex format|NaN' "$log"; then
   echo "renderer diagnostics contain a fatal visual error" >&2
   exit 1
 fi
-grep -Fq 'TRACES_SIGHT_OVERLAY_TARGET active=false screenOpen=true' "$log" || {
+grep -Fq 'TRACES_VISUAL_EDITOR_RENDERED overlaySuppressed=true' "$log" || {
   echo "Trace Sight treatment did not suppress itself for the open GUI" >&2
   exit 1
 }
-grep -Fq 'noteEchoes=1' "$log" || {
+grep -Eq 'TRACES_VISUAL_NOTE_ECHO annotation=[a-f0-9-]{36} revision=[1-9][0-9]* noteEchoes=1 edges=[1-9][0-9]*$' "$log" || {
   echo "annotation echo playback was not observed by renderer diagnostics" >&2
   exit 1
 }
 if [[ "$SHADER_COMPAT" == "true" ]]; then
+  shader_evidence_args=("$RUN" "$OUT/shader-compat-artifacts.json" --before "$OUT/shader-prepared-files.json")
   if [[ -n "${TRACES_SHADER_COMPAT_RECEIPT:-}" ]]; then
-    cp "$TRACES_SHADER_COMPAT_RECEIPT" "$OUT/shader-compat-artifacts.json"
-  else
-    shader_sha256="$(sha256sum "$SHADER_SOURCE" | awk '{print $1}')"
-    printf '{\n  "shaderPack": {"name": "%s", "sha256": "%s"},\n  "shadersEnabled": true\n}\n' \
-      "$SHADER_PACK" "$shader_sha256" >"$OUT/shader-compat-artifacts.json"
+    shader_evidence_args+=(--deps "$TRACES_SHADER_COMPAT_RECEIPT")
   fi
+  python3 -B scripts/visual-validation/shader_receipt.py "${shader_evidence_args[@]}"
   grep -Fq 'ComplementaryReimagined_r5.8.1.zip' "$OUT/client-console.log" || {
     echo "Complementary shader pack was not observed in the client log" >&2
     exit 1

@@ -8,23 +8,27 @@ import net.minecraftforge.event.server.ServerStartedEvent
 import net.minecraftforge.event.server.ServerStoppingEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.event.entity.living.LivingDeathEvent
+import net.minecraftforge.event.entity.EntityTeleportEvent
 import com.goodcontent.footprintsanddeathechoes.network.TracesNetwork
 import net.minecraft.server.level.ServerLevel
 import net.minecraftforge.event.level.BlockEvent
 import net.minecraftforge.event.level.ChunkEvent
 import net.minecraftforge.eventbus.api.EventPriority
 import com.goodcontent.footprintsanddeathechoes.api.ReturnSummaryApi
+import com.goodcontent.footprintsanddeathechoes.storage.ArenaDuelArchiveApi
 import com.goodcontent.footprintsanddeathechoes.trace.TraceEpisodes
 object TracesForgeEvents {
     @SubscribeEvent
     fun onServerStarted(event: ServerStartedEvent) {
+        ArenaDuelArchiveApi.retire(event.server)
         TracesMod.getRuntime(event.server)
     }
 
     @SubscribeEvent
     fun onServerStopping(event: ServerStoppingEvent) {
         TracesNetwork.onServerStopping()
-        TracesMod.removeRuntime(event.server)
+        try { TracesMod.removeRuntime(event.server) }
+        finally { ArenaDuelArchiveApi.retire(event.server) }
     }
 
     @SubscribeEvent
@@ -46,6 +50,14 @@ object TracesForgeEvents {
         val player = event.entity as? ServerPlayer ?: return
         TracesNetwork.onPlayerChangedDimension(player)
         TracesMod.getRuntime(player.server).onPlayerChangedDimension(player, event.from)
+    }
+
+    @SubscribeEvent(priority = EventPriority.MONITOR)
+    fun onPlayerTeleportIntent(event: EntityTeleportEvent) {
+        val player = event.entity as? ServerPlayer ?: return
+        if (!event.isCanceled && player.server.isSameThread) {
+            TracesMod.runtimeIfPresent(player.server)?.onPlayerTeleportIntent(player, event.prev, event.target)
+        }
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
@@ -98,11 +110,11 @@ object TracesForgeEvents {
 
     // Break, piston and explosion events can describe operations that never change a block.
     // ErosionService rechecks actual loaded supports before deleting any saved footprint.
-    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    @SubscribeEvent(priority = EventPriority.MONITOR)
     fun onFluidPlaced(event: BlockEvent.FluidPlaceBlockEvent) {
-        if (event.isCanceled) return
+        if (event.isCanceled || event.originalState == event.newState) return
         val level = event.level as? ServerLevel ?: return
-        TracesMod.getRuntime(level.server).onFluidPlaced(level, event.pos)
+        if (level.server.isSameThread) TracesMod.getRuntime(level.server).onFluidPlaced(level, event.pos, event.newState)
     }
 
 

@@ -1,6 +1,19 @@
 package com.goodcontent.footprintsanddeathechoes.storage
 
+import com.goodcontent.footprintsanddeathechoes.util.TraceShardId
 import java.util.UUID
+
+/** First reads and retries both preserve existing live authority and register only what actually fits. */
+internal fun admitPresentShard(
+    loaded: MutableMap<TraceShardId, TraceShardState>, id: TraceShardId, incoming: TraceShardState,
+    makeRoom: (TraceShardId) -> Boolean, accepted: (TraceShardId, TraceShardState) -> Unit,
+): ShardRead.Present<TraceShardState>? {
+    loaded[id]?.let { return ShardRead.Present(it) }
+    if (!makeRoom(id)) return null
+    loaded[id] = incoming
+    accepted(id, incoming)
+    return ShardRead.Present(incoming)
+}
 
 /** Pure transitions used by the server-thread manager; no worker may apply live authority. */
 internal enum class NoteRecoveryDecision { COMMITTED, RETRY_EXACT, CONFLICT, INDETERMINATE }

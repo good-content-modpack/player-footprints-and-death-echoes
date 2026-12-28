@@ -35,9 +35,12 @@ object TraceObservations {
     private fun presentationAllowed(mc: Minecraft): Boolean =
         mc.player != null && mc.level != null && mc.screen == null && !mc.options.hideGui
 
+    private fun hintPresentationAllowed(mc: Minecraft): Boolean =
+        presentationAllowed(mc) && TracesClientHandlers.inputContextAvailable(mc)
+
     private fun hintValid(): Boolean {
         val mc = Minecraft.getInstance()
-        return presentationAllowed(mc) && !TracesClientState.overlayEnabled && mc.level === world &&
+        return hintPresentationAllowed(mc) && !TracesClientState.overlayEnabled && mc.level === world &&
             epoch == TracesClientState.observationEpoch && fresh && near &&
             TracesClientState.subscriptionFresh(mc.level!!.dimension().location().toString())
     }
@@ -62,9 +65,10 @@ object TraceObservations {
             val eye = player.eyePosition
             val origin = camera.position
             val direction = Vec3(camera.lookVector).normalize()
+            val aiming = TracesClientState.overlayEnabled && presentationAllowed(mc)
             val local = (TracesClientState.nearbyTraces(player.x, player.z, 13.0).filter {
-                abs(it.y - player.y) <= 5.0
-            } + if (TracesClientState.overlayEnabled && presentationAllowed(mc)) {
+                abs(it.y - player.y) <= 5.0 && it.owner?.id?.let { id -> id != player.uuid } == true
+            } + if (aiming) {
                 TracesClientState.nearbyTraces(origin.x, origin.z, 13.0).filter { abs(it.y - origin.y) <= 13.0 }
             } else emptyList()).distinct()
             val marks = FootprintRenderCache.localFootprints(level, local)
@@ -79,7 +83,7 @@ object TraceObservations {
                     if (TraceObservationGeometry.inside(center, player.position(), 12.0, 4.0)) outer = true
                     if (!near && TraceObservationGeometry.inside(center, player.position(), 8.0, 3.0) && unobstructed(eye, center)) near = true
                 }
-                if (TracesClientState.overlayEnabled && presentationAllowed(mc)) {
+                if (aiming) {
                     TraceObservationGeometry.aim(center, origin, direction) { unobstructed(origin, center) }?.let { (perpendicular, along) ->
                         candidates += TraceAimCandidate(trace.owner, perpendicular, along,
                             "${trace.owner?.id}:${trace.x}:${trace.y}:${trace.z}:${trace.sequenceIndex}:${trace.kind}")
@@ -89,7 +93,7 @@ object TraceObservations {
         }
         if (fresh && TracesClientState.overlayEnabled && presentationAllowed(mc)) aim.update(candidates, now) else aim.clear()
         if (!hintValid()) NoticeClient.cancelTransient(NOTICE_KEY)
-        if (encounter.update(now, fresh, near, outer, TracesClientState.overlayEnabled, presentationAllowed(mc))) {
+        if (encounter.update(now, fresh, near, outer, TracesClientState.overlayEnabled, hintPresentationAllowed(mc))) {
             NoticeClient.submitTransient(NOTICE_KEY, GameplayNotice(NOTICE_KEY, NoticeTheme.TRACES,
                 Component.translatable("message.traces.nearby"),
                 Component.translatable("message.traces.nearby_hint", Component.keybind("key.traces.reveal"))),

@@ -22,6 +22,7 @@ class TraceAnnotation(
     private val echoBytes: ByteArray? = encodedEcho?.copyOf()
     val hasEcho: Boolean get() = echoBytes != null
     val encodedEcho: ByteArray? get() = echoBytes?.copyOf()
+    internal fun sameEchoAs(other: TraceAnnotation?): Boolean = Arrays.equals(echoBytes, other?.echoBytes)
 
     fun copy(
         id: UUID = this.id, text: String = this.text, icon: String = this.icon, color: Int = this.color,

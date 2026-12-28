@@ -30,7 +30,11 @@ final class FeatureObservationTest {
         FeatureObservation.annotation(log, ctx, "annotation.update", "rejected", "permission", id, 2);
         FeatureObservation.archive(log, "minecraft:overworld", 3, -2, true, 7, 128);
         FeatureObservation.archive(log, "minecraft:the_nether", 3, -2, false, 7, 128);
-        assertEquals(4, records.size());
+        FeatureObservation.annotation(log, ctx, "annotation.publish", "committed", "durable", id, 2);
+        assertEquals(5, records.size());
+        assertTrue(records.get(4).contains("stage=durable_publication"));
+        assertTrue(records.get(4).contains("result=committed reason=durable"));
+        assertFalse(records.get(4).contains("storage_admission"));
         assertTrue(records.get(0).contains("result=admitted reason=storage_accepted"), records.toString());
         assertTrue(records.get(1).contains("result=rejected reason=permission"), records.toString());
         assertTrue(records.get(2).contains("result=published reason=archive_publication_confirmed"), records.toString());

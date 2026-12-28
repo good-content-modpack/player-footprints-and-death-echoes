@@ -5,7 +5,8 @@ public final class FeatureObservation {
     private FeatureObservation() {}
     public static void annotation(PlaytestLog log, Supplier<PlaytestLog.Context> context, String event, String result, String reason, java.util.UUID id, int revision) {
         if (!log.enabled("annotation")) return;
-        log.debug("annotation", event, context.get(), result, reason, () -> PlaytestLog.fields("annotation", id, "revision", revision, "stage", "storage_admission"));
+        String stage = "annotation.publish".equals(event) ? "durable_publication" : "storage_admission";
+        log.debug("annotation", event, context.get(), result, reason, () -> PlaytestLog.fields("annotation", id, "revision", revision, "stage", stage));
     }
     public static void archive(PlaytestLog log, String dimension, int shardX, int shardZ, boolean published, long revision, int bytes) {
         if (!log.enabled("persistence")) return;

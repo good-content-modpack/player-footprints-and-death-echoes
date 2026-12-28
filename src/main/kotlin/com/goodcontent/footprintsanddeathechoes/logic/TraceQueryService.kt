@@ -7,7 +7,6 @@ import com.goodcontent.footprintsanddeathechoes.domain.TrafficPotential
 import net.minecraft.core.BlockPos
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.Level
-import com.goodcontent.footprintsanddeathechoes.util.Geometry
 
 class TraceQueryService : TraceQueryApi {
     override fun tracesWithin(level: Level, boundsMin: BlockPos, boundsMax: BlockPos): TraceQueryResult {
@@ -34,14 +33,7 @@ class TraceQueryService : TraceQueryApi {
         val localAlive = localTraces.filter { it.surviving }
         val localSurvivingStrength = localAlive.sumOf { it.strength.toDouble() }.toFloat()
 
-        val shard = Geometry.worldToShard(pos)
-        val regionalBounds = Geometry.shardToBounds(shard.first, shard.second)
-        val regionalTraces = storage.queryTraces(
-            BlockPos(regionalBounds.first.x, level.minBuildHeight, regionalBounds.first.z),
-            BlockPos(regionalBounds.second.x, level.maxBuildHeight - 1, regionalBounds.second.z),
-        )
-        val regionalAlive = regionalTraces.filter { it.surviving }
-        val regionalSurvivingStrength = regionalAlive.sumOf { it.strength.toDouble() }.toFloat()
+        val regionalSurvivingStrength = storage.regionalSurvivingStrength(pos, level.minBuildHeight, level.maxBuildHeight - 1)
 
         val globalStrength = storage.serverSurvivingStrength()
         val globalPercentile = localAlive.maxOfOrNull { it.strength }?.let(storage::serverPercentile)
@@ -58,7 +50,7 @@ class TraceQueryService : TraceQueryApi {
             maxStrength = strength.maxOrNull() ?: 0f,
             meanStrength = if (strength.isNotEmpty()) strength.average().toFloat() else 0f,
             sequenceCount = localTraces.map { it.sequenceId }.toSet().size,
-            isRainExposed = level.isRaining,
+            isRainExposed = level.isRainingAt(pos),
             localSurvivingStrength = localSurvivingStrength,
             regionalSurvivingStrength = regionalSurvivingStrength,
             serverSurvivingStrength = serverSurvivingStrength,

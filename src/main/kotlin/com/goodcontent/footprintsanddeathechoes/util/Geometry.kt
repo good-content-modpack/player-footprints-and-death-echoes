@@ -3,7 +3,7 @@ package com.goodcontent.footprintsanddeathechoes.util
 import net.minecraft.core.BlockPos
 
 object Geometry {
-    fun floorDiv(v: Int, by: Int): Int = if (v >= 0) v / by else -((-v + by - 1) / by)
+    fun floorDiv(v: Int, by: Int): Int = Math.floorDiv(v, by)
 
     fun worldToShard(blockPos: BlockPos): Pair<Int, Int> {
         val rx = floorDiv(blockPos.x, 256)

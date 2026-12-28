@@ -7,7 +7,7 @@ import java.util.UUID
 internal class TraceRecordSet : AbstractMutableCollection<FootTrace>() {
     private val records = LinkedHashMap<UUID, FootTrace>()
     override val size: Int get() = records.size
-    override fun add(element: FootTrace): Boolean = records.put(element.id, element) == null
+    override fun add(element: FootTrace): Boolean = records.putIfAbsent(element.id, element) == null
     override fun iterator(): MutableIterator<FootTrace> = records.values.iterator()
     override fun remove(element: FootTrace): Boolean = records.remove(element.id, element)
     fun byId(id: UUID): FootTrace? = records[id]

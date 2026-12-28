@@ -7,7 +7,7 @@ import java.util.UUID
 internal class AnnotationRecordSet : AbstractMutableCollection<TraceAnnotation>() {
     private val records = LinkedHashMap<UUID, TraceAnnotation>()
     override val size: Int get() = records.size
-    override fun add(element: TraceAnnotation): Boolean = records.put(element.id, element) == null
+    override fun add(element: TraceAnnotation): Boolean = records.putIfAbsent(element.id, element) == null
     override fun iterator(): MutableIterator<TraceAnnotation> = records.values.iterator()
     override fun remove(element: TraceAnnotation): Boolean = records.remove(element.id, element)
     fun replace(element: TraceAnnotation) { require(element.id in records); records[element.id] = element }

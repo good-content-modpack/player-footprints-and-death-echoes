@@ -10,9 +10,9 @@ import com.goodcontent.footprintsanddeathechoes.domain.validWorldPoint
 import net.minecraft.core.BlockPos
 import net.minecraft.resources.ResourceLocation
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -206,21 +206,23 @@ object TraceSerializer {
         }
     }
 
-    internal fun encodeV3(state: TraceShardState, bounds: Pair<BlockPos, BlockPos>): ByteArray = encode(state, bounds, MAJOR)
+    internal fun encodeV3(state: TraceShardState, bounds: Pair<BlockPos, BlockPos>): ByteArray =
+        encode(state.persistenceSnapshot(), bounds, MAJOR)
 
-    internal fun encodeV4(state: TraceShardState, bounds: Pair<BlockPos, BlockPos>): ByteArray = encode(state, bounds, LIVE_MAJOR)
+    internal fun encodeV4(state: TraceShardState, bounds: Pair<BlockPos, BlockPos>): ByteArray = encodeV4(state.persistenceSnapshot(), bounds)
+
+    internal fun encodeV4(snapshot: TracePersistenceSnapshot, bounds: Pair<BlockPos, BlockPos>,
+                          byteLimit: Int = MAX_SHARD_BYTES.toInt()): ByteArray = encode(snapshot, bounds, LIVE_MAJOR, byteLimit)
 
     internal fun decodeV4(bytes: ByteArray, label: Path): TraceShardState = parse(bytes, label, liveOnly = true)
 
-    private fun encode(state: TraceShardState, bounds: Pair<BlockPos, BlockPos>, major: Int): ByteArray {
+    private fun encode(state: TracePersistenceSnapshot, bounds: Pair<BlockPos, BlockPos>, major: Int,
+                       byteLimit: Int = MAX_SHARD_BYTES.toInt()): ByteArray {
         require(state.footTraces.size <= MAX_FOOT_TRACES && state.annotations.size <= MAX_ANNOTATIONS &&
-            state.seenStates.size <= MAX_SEEN_STATES && state.tileRevisionsSnapshot().size <= MAX_TILE_REVISIONS) {
+            state.seenStates.size <= MAX_SEEN_STATES && state.tileRevisions.size <= MAX_TILE_REVISIONS) {
             "shard record counts exceed the codec safety envelope"
         }
-        require(state.footTraces.none { it.kind == TraceKind.FOOTPRINT && it.support == null }) {
-            "footprint trace has no supporting block"
-        }
-        val payload = ByteArrayOutputStream()
+        val payload = BoundedShardBytes(byteLimit)
         DataOutputStream(payload).use { out ->
             out.writeInt(MAGIC)
             out.writeShort(major)
@@ -239,7 +241,7 @@ object TraceSerializer {
             state.footTraces.forEach { writeFootTrace(out, it) }
 
             out.writeByte(TILE_REVISION_BLOCK)
-            val tileRevisions = state.tileRevisionsSnapshot()
+            val tileRevisions = state.tileRevisions
             out.writeInt(tileRevisions.size)
             tileRevisions.forEach { (tile, revision) ->
                 require(revision in 1 until Long.MAX_VALUE) { "invalid tile revision $revision" }
@@ -268,15 +270,38 @@ object TraceSerializer {
             out.writeInt(1)
         }
 
-        require(payload.size() <= MAX_SHARD_BYTES - FOOTER_BYTES) { "oversized encoded shard" }
-        val body = payload.toByteArray()
-        val crc = CRC32().also { it.update(body) }
-        val footerBuffer = ByteArrayOutputStream()
-        DataOutputStream(footerBuffer).use { footerOut ->
-            footerOut.writeInt(state.footTraces.size + state.annotations.size + state.seenStates.size)
-            footerOut.writeLong(crc.value)
+        return payload.finish(state.footTraces.size + state.annotations.size + state.seenStates.size)
+    }
+
+    /** Emits one bounded body and appends its footer in place before the only final copy. */
+    private class BoundedShardBytes(private val limit: Int) : OutputStream() {
+        init { require(limit in FOOTER_BYTES..MAX_SHARD_BYTES.toInt()) { "invalid shard byte limit" } }
+        private var bytes = ByteArray(minOf(limit, 4096))
+        private var size = 0
+
+        private fun reserve(count: Int) {
+            require(count <= limit - FOOTER_BYTES - size) { "oversized encoded shard" }
+            val needed = size + count + FOOTER_BYTES
+            if (needed > bytes.size) bytes = bytes.copyOf(minOf(limit, maxOf(needed, bytes.size * 2)))
         }
-        return body + footerBuffer.toByteArray()
+
+        override fun write(value: Int) {
+            reserve(1)
+            bytes[size++] = value.toByte()
+        }
+
+        override fun write(source: ByteArray, offset: Int, length: Int) {
+            java.util.Objects.checkFromIndexSize(offset, length, source.size)
+            reserve(length)
+            source.copyInto(bytes, size, offset, offset + length)
+            size += length
+        }
+
+        fun finish(records: Int): ByteArray {
+            val crc = CRC32().also { it.update(bytes, 0, size) }
+            ByteBuffer.wrap(bytes).putInt(size, records).putLong(size + Int.SIZE_BYTES, crc.value)
+            return if (size + FOOTER_BYTES == bytes.size) bytes else bytes.copyOf(size + FOOTER_BYTES)
+        }
     }
 
     @Synchronized

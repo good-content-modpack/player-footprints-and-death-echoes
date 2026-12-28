@@ -2,7 +2,9 @@ package com.goodcontent.footprintsanddeathechoes.client
 
 import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
 import com.goodcontent.footprintsanddeathechoes.network.TracesNetwork
+import com.mojang.blaze3d.platform.InputConstants
 import net.minecraft.client.Minecraft
+import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.network.chat.Component
 import net.minecraftforge.api.distmarker.Dist
 import net.minecraftforge.client.event.InputEvent
@@ -11,6 +13,7 @@ import net.minecraftforge.client.event.RegisterKeyMappingsEvent
 import net.minecraftforge.client.event.RenderLevelStageEvent
 import net.minecraftforge.event.TickEvent
 import net.minecraftforge.event.level.ChunkEvent
+import net.minecraftforge.event.level.LevelEvent
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.fml.common.Mod
@@ -38,7 +41,7 @@ object TracesClientKeyBindings {
 object TracesClientHandlers {
     internal const val REVEAL_QUERY_INTERVAL_TICKS = 5
     internal const val HIDDEN_QUERY_INTERVAL_TICKS = 100
-    private var cooldown = 0
+    private val queryCadence = TraceQueryCadence()
 
     @SubscribeEvent
     @JvmStatic
@@ -49,23 +52,35 @@ object TracesClientHandlers {
     @SubscribeEvent
     @JvmStatic
     @Suppress("UNUSED_PARAMETER")
-    fun onKeyInput(event: InputEvent.Key) {
-        val mc = Minecraft.getInstance()
-        // Rail Beetle and other vehicle controls own input while mounted; do not
-        // consume their shared key context or leave a trace action latched.
-        if (!inputContextAvailable(mc)) return
-        mc.level?.let { TracesClientState.invalidateOtherDimension(it.dimension().location().toString()) }
-        if (TracesClientConfig.revealToggle.consumeClick()) {
+    fun onKeyInput(event: InputEvent.Key) = drainBlockedInput()
+
+    @SubscribeEvent
+    @JvmStatic
+    @Suppress("UNUSED_PARAMETER")
+    fun onMouseInput(event: InputEvent.MouseButton.Post) = drainBlockedInput()
+
+    private fun drainBlockedInput() {
+        if (!inputContextAvailable(Minecraft.getInstance())) traceInput(false)
+    }
+
+    private fun traceInput(allowed: Boolean): TraceInputActions = consumeTraceInput(allowed,
+        TracesClientConfig.revealToggle::consumeClick, TracesClientConfig.placeAnnotation::consumeClick)
+
+    private fun applyTraceInput(mc: Minecraft) {
+        val actions = traceInput(inputContextAvailable(mc))
+        if (actions.toggle) {
             TracesClientState.toggleOverlay()
-            cooldown = 0
-            Minecraft.getInstance().player?.displayClientMessage(
+            queryCadence.reset()
+            mc.player?.displayClientMessage(
                 Component.translatable(
                     if (TracesClientState.overlayEnabled) "message.traces.enabled" else "message.traces.disabled"
                 ),
                 true,
             )
         }
-        if (TracesClientConfig.placeAnnotation.consumeClick()) {
+        if (actions.edit) {
+            val bound = TracesClientConfig.placeAnnotation.key
+            val openingKey = bound.value.takeIf { bound.type == InputConstants.Type.KEYSYM }
             if (mc.player != null) {
                 val blockHit = (mc.hitResult as? net.minecraft.world.phys.BlockHitResult)
                     ?.takeIf { it.type == net.minecraft.world.phys.HitResult.Type.BLOCK }
@@ -73,7 +88,6 @@ object TracesClientHandlers {
                     mc.level ?: return,
                     mc.player ?: return,
                     TracesClientState.visibleAnnotations(),
-                    blockHit,
                 )
                 val target = targetedAnnotation?.let { net.minecraft.core.BlockPos(it.x, it.y, it.z) }
                     ?: blockHit?.blockPos
@@ -82,19 +96,22 @@ object TracesClientHandlers {
                     val existing = targetedAnnotation ?: TracesClientState.visibleAnnotations().firstOrNull {
                         it.x == target.x && it.y == target.y && it.z == target.z
                     }
-                    if (existing == null || existing.canEdit) {
-                        mc.setScreen(AnnotationDrafts.retainedAt(target)?.let { AnnotationEditScreen(it, openingKeyCode = event.key) }
-                            ?: AnnotationEditScreen(
-                                target, existing, recent.getOrNull(), recent.exceptionOrNull()?.message.orEmpty(),
-                                openingKeyCode = event.key,
-                            ))
+                    val retained = AnnotationDrafts.retainedAt(target)
+                    if (retained != null) {
+                        mc.setScreen(AnnotationEditScreen(retained, openingKeyCode = openingKey))
+                    } else if (existing == null || existing.canEdit) {
+                        mc.setScreen(AnnotationEditScreen(
+                            target, existing, recent.getOrNull(), recent.exceptionOrNull()?.message.orEmpty(), openingKeyCode = openingKey,
+                        ))
                     } else {
                         mc.player?.displayClientMessage(Component.literal("This note belongs to another player"), true)
                     }
                 } else {
                     // Air-target key explicitly opens previous-connection drafts as read-only text.
-                    AnnotationDrafts.previousSessionDraft()?.let { mc.setScreen(AnnotationEditScreen(it, openingKeyCode = event.key)) }
+                    AnnotationDrafts.previousSessionDraft()?.let { mc.setScreen(AnnotationEditScreen(it, openingKeyCode = openingKey)) }
                 }
+                if (mc.screen is AnnotationEditScreen && java.lang.Boolean.getBoolean("traces.visualValidation"))
+                    TracesClientLog.LOGGER.info("TRACES_VISUAL_EDITOR_OPENED key={}", openingKey)
             }
         }
     }
@@ -110,18 +127,17 @@ object TracesClientHandlers {
     fun onClientTick(_event: TickEvent.ClientTickEvent) {
         if (_event.phase != TickEvent.Phase.END) return
         val mc = Minecraft.getInstance()
-        com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.observeClientContext(mc)
-        if (mc.level?.let { TracesClientState.invalidateOtherDimension(it.dimension().location().toString()) } == true) cooldown = 0
+        com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.clientTick(mc)
+        if (mc.level?.let { TracesClientState.invalidateOtherDimension(it.dimension().location().toString()) } == true) queryCadence.reset()
         AnnotationDrafts.observeContext()
+        applyTraceInput(mc)
         TraceSightOverlayRenderer.updateTarget(
             TracesClientState.overlayEnabled && mc.level != null && mc.player != null && mc.screen == null,
         )
         TraceObservations.tick()
         val player = mc.player ?: return
-        if (cooldown > 0) {
-            cooldown--
-            return
-        }
+        TracesClientState.rearmViewedApproaches(player.position())
+        if (!queryCadence.tick(queryIntervalTicks(TracesClientState.overlayEnabled))) return
         if (TracesConfig.client.visualDiagnostics.get()) {
             TracesClientLog.LOGGER.debug(
                 "Requesting nearby traces: overlay={}, player={}, payloadTraces={}",
@@ -131,26 +147,65 @@ object TracesClientHandlers {
             )
         }
         TracesNetwork.requestNearby(TracesConfig.client.maxRenderDistance.get())
-        cooldown = queryIntervalTicks(TracesClientState.overlayEnabled)
+    }
+
+    @SubscribeEvent
+    @JvmStatic
+    fun onClientLevelUnload(event: LevelEvent.Unload) {
+        val retired = event.level as? ClientLevel ?: return
+        val mc = Minecraft.getInstance()
+        if (mc.isSameThread) TracesClientRenderer.releaseGeometry(retired)
+        else mc.execute { TracesClientRenderer.releaseGeometry(retired) }
     }
 
     @SubscribeEvent
     @JvmStatic
     fun onLogout(_event: ClientPlayerNetworkEvent.LoggingOut) {
+        TracesClientRenderer.releaseGeometry()
         com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.disconnect()
         TracesClientState.clearTraceTiles()
         AnnotationDrafts.disconnect()
         TraceObservations.reset()
-        cooldown = 0
+        queryCadence.reset()
     }
 
     @SubscribeEvent
     @JvmStatic
-    fun onChunkLoaded(event: ChunkEvent.Load) {
-        if (!event.level.isClientSide) return
-        FootprintRenderCache.invalidateTerrainCell(event.chunk.pos.x, event.chunk.pos.z)
+    fun onChunkLoaded(event: ChunkEvent.Load) { terrainChanged(event) }
+
+    @SubscribeEvent
+    @JvmStatic
+    fun onChunkUnloaded(event: ChunkEvent.Unload) { terrainChanged(event) }
+
+    private fun terrainChanged(event: ChunkEvent) {
+        val level = event.level as? ClientLevel ?: return
+        val pos = event.chunk.pos
+        val mc = Minecraft.getInstance()
+        if (mc.isSameThread) {
+            if (mc.level === level) FootprintRenderCache.invalidateTerrainCell(pos.x, pos.z)
+        } else mc.execute { if (mc.level === level) FootprintRenderCache.invalidateTerrainCell(pos.x, pos.z) }
     }
 
     internal fun queryIntervalTicks(overlayEnabled: Boolean): Int =
         if (overlayEnabled) REVEAL_QUERY_INTERVAL_TICKS else HIDDEN_QUERY_INTERVAL_TICKS
+}
+
+internal class TraceQueryCadence {
+    private var remaining = 0
+    fun reset() { remaining = 0 }
+    fun tick(interval: Int): Boolean {
+        if (remaining > 0 && --remaining > 0) return false
+        remaining = interval
+        return true
+    }
+}
+
+internal data class TraceInputActions(val toggle: Boolean, val edit: Boolean)
+
+internal fun consumeTraceInput(allowed: Boolean, consumeToggle: () -> Boolean, consumeEdit: () -> Boolean): TraceInputActions {
+    val toggle = consumeToggle()
+    val edit = consumeEdit()
+    while (consumeToggle()) { /* ignore queued repeats */ }
+    while (consumeEdit()) { /* ignore queued repeats */ }
+    return TraceInputActions(allowed && toggle, allowed && edit)
 }

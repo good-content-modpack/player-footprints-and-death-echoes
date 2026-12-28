@@ -6,6 +6,7 @@ import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
+import net.minecraft.world.phys.shapes.VoxelShape
 import kotlin.math.floor
 
 data class ResolvedTraceSurface(
@@ -30,24 +31,31 @@ object TraceSupportResolver {
             val state = chunk.getBlockState(blockPos)
             if (state.isAir) continue
             val shape = state.getCollisionShape(level, blockPos, CollisionContext.empty())
-            var top = Double.NEGATIVE_INFINITY
-            shape.forAllBoxes { minX, _, minZ, maxX, maxY, maxZ ->
-                if (localX >= minX - EPSILON && localX <= maxX + EPSILON &&
-                    localZ >= minZ - EPSILON && localZ <= maxZ + EPSILON &&
-                    blockPos.y + maxY <= point.y + STEP_TOLERANCE + EPSILON) {
-                    top = maxOf(top, maxY)
-                }
-            }
-            if (!top.isFinite()) continue
+            val top = sampledTraceTop(shape, localX, localZ, point.y - blockPos.y) ?: continue
             return ResolvedTraceSurface(
-                Vec3(point.x, blockPos.y + top + SURFACE_OFFSET, point.z),
+                Vec3(point.x, blockPos.y + top + CAPTURED_TRACE_OFFSET, point.z),
                 TraceSupport(blockPos.immutable(), BuiltInRegistries.BLOCK.getKey(state.block)),
             )
         }
         return null
     }
 
-    private const val EPSILON = 1.0e-6
-    private const val STEP_TOLERANCE = 0.25
-    private const val SURFACE_OFFSET = 0.012
 }
+
+internal const val CAPTURED_TRACE_OFFSET = 0.012
+
+/** Local shape height at the actual X/Z, limited relative to the actor's feet. */
+internal fun sampledTraceTop(shape: VoxelShape, x: Double, z: Double, localFeetY: Double): Double? =
+    collisionTopAt(shape, x, z, localFeetY + STEP_TOLERANCE)
+
+internal fun collisionTopAt(shape: VoxelShape, x: Double, z: Double, maximumLocalY: Double = Double.POSITIVE_INFINITY): Double? {
+    val tolerance = 1.0e-6
+    var top = Double.NEGATIVE_INFINITY
+    shape.forAllBoxes { minX, _, minZ, maxX, maxY, maxZ ->
+        if (x >= minX - tolerance && x <= maxX + tolerance && z >= minZ - tolerance && z <= maxZ + tolerance &&
+            maxY <= maximumLocalY + tolerance) top = maxOf(top, maxY)
+    }
+    return top.takeIf(Double::isFinite)
+}
+
+private const val STEP_TOLERANCE = 0.25

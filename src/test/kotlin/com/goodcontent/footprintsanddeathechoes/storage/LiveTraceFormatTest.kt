@@ -11,12 +11,27 @@ import net.minecraft.resources.ResourceLocation
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
 
 /** Authored only; execution requires separate user approval. */
 class LiveTraceFormatTest {
+    @Test fun unsupportedDirectoryBarrierCannotInstallFirstRootOrArchiveBytes(@TempDir root: Path) {
+        val dimension = ResourceLocation("minecraft", "overworld")
+        val refuse: (Path) -> Unit = { throw IOException("fixture provider denies directory barrier") }
+        assertThrows(IOException::class.java) { LiveTraceRoot.open(root, dimension, refuse) }
+        assertFalse(Files.exists(root.resolve("schema")))
+        val shard = root.resolve("r.0.0.traces")
+        assertThrows(IOException::class.java) { TraceArchive.publish(shard, byteArrayOf(1), 1, refuse) }
+        assertEquals(0L, Files.list(root).use { it.count() })
+        assertTrue(LiveTraceRoot.open(root, dimension).isEmpty())
+        assertTrue(TraceArchive.publish(shard, byteArrayOf(1), 1))
+        assertThrows(IOException::class.java) { TraceArchive.publish(shard, byteArrayOf(2), 2, refuse) }
+        assertArrayEquals(byteArrayOf(1), TraceArchive.readLatest(shard).payload)
+    }
+
     @Test fun rootDiscoveryIncludesManifestAndBackupOnly(@TempDir world: Path) {
         val root = world.resolve("data/footprints_and_death_echoes")
         val dimension = ResourceLocation("minecraft", "overworld")

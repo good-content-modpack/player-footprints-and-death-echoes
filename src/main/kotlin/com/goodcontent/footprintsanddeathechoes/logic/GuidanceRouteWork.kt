@@ -19,17 +19,20 @@ internal class GuidanceRouteWork(private val player: Vec3) {
     private val annotations = TreeMap<UUID, TraceAnnotation>(compareBy(UUID::toString))
     private val runs = mutableListOf<Run>()
     private val cells = mutableMapOf<Cell, MutableList<Anchor>>()
-    private enum class Phase { BUILD, SEARCH, SELECT_ENDS, RESULTS, PATH, DONE }
+    private enum class Phase { BUILD, INDEX, MINIMUM_ENDS, SEARCH, SELECT_ENDS, RESULTS, PATH, DONE }
     private var phase = Phase.BUILD
     private var sequenceIterator: Iterator<Map.Entry<UUID, TreeMap<Int, FootTrace>>>? = null
     private var traceIterator: Iterator<FootTrace>? = null
     private var currentRun: Run? = null
+    private var indexedRun = 0
+    private var anchorIndex = 0
     private var annotationIterator: Iterator<TraceAnnotation>? = null
     private var note: TraceAnnotation? = null
     private var cellKeys: List<Cell> = emptyList()
     private var cellIndex = 0
     private var anchorIterator: Iterator<Anchor>? = null
-    private val ends = mutableMapOf<Run, End>()
+    private var endMinimums = mutableMapOf<Run, Double>()
+    private var ends = mutableMapOf<Run, End>()
     private var endIterator: Iterator<Map.Entry<Run, End>>? = null
     private var best: Candidate? = null
     private val ranked = TreeSet<Candidate>(compareBy<Candidate> { it.distance }.thenBy { it.note.id.toString() })
@@ -47,7 +50,7 @@ internal class GuidanceRouteWork(private val player: Vec3) {
         if (!trace.surviving) return
         val seq = sequences.getOrPut(trace.sequenceId) { TreeMap() }
         val old = seq[trace.sequenceIndex]
-        if (old == null || trace.id.toString() < old.id.toString()) seq[trace.sequenceIndex] = trace
+        if (old == null || trace.id < old.id) seq[trace.sequenceIndex] = trace
     }
     fun addAnnotation(note: TraceAnnotation) { annotations[note.id] = note }
 
@@ -64,8 +67,7 @@ internal class GuidanceRouteWork(private val player: Vec3) {
                             currentRun = null
                             continue
                         }
-                        annotationIterator = annotations.values.iterator()
-                        phase = Phase.SEARCH
+                        phase = Phase.INDEX
                         continue
                     }
                     val trace = traceIterator!!.next()
@@ -82,16 +84,29 @@ internal class GuidanceRouteWork(private val player: Vec3) {
                     run.prefix.add((run.prefix.lastOrNull() ?: 0.0) + distance)
                     val dx = trace.x - player.x; val dy = trace.y - player.y; val dz = trace.z - player.z
                     val startDistance = squared(dx, dy, dz)
-                    if (startDistance <= 25.0) {
-                        if (startDistance < run.startDistance - EPSILON) {
-                            run.startDistance = startDistance; run.starts.clear()
-                        }
-                        if (abs(startDistance - run.startDistance) <= EPSILON) run.starts.add(index)
-                    }
-                    cells.getOrPut(cell(trace.x, trace.y, trace.z)) { mutableListOf() }.add(Anchor(run, index, trace))
+                    if (startDistance <= 25.0) run.startDistance = minOf(run.startDistance, startDistance)
                     remaining--
                 }
-                Phase.SEARCH -> {
+                Phase.INDEX -> {
+                    if (indexedRun == runs.size) {
+                        annotationIterator = annotations.values.iterator()
+                        phase = Phase.MINIMUM_ENDS
+                        continue
+                    }
+                    val run = runs[indexedRun]
+                    if (run.traces.size < 2 || !run.startDistance.isFinite()) {
+                        indexedRun++
+                        remaining-- // bounded even when every run is ineligible
+                        continue
+                    }
+                    val trace = run.traces[anchorIndex]
+                    val distance = squared(trace.x - player.x, trace.y - player.y, trace.z - player.z)
+                    if (distance <= 25.0 && abs(distance - run.startDistance) < GuidanceEngine.ATTACHMENT_EPSILON) run.starts.add(anchorIndex)
+                    cells.getOrPut(cell(trace.x, trace.y, trace.z)) { mutableListOf() }.add(Anchor(run, anchorIndex, trace))
+                    if (++anchorIndex == run.traces.size) { indexedRun++; anchorIndex = 0 }
+                    remaining--
+                }
+                Phase.MINIMUM_ENDS, Phase.SEARCH -> {
                     if (note == null) {
                         if (annotationIterator?.hasNext() != true) {
                             rankedIterator = ranked.iterator(); phase = Phase.RESULTS; continue
@@ -99,13 +114,19 @@ internal class GuidanceRouteWork(private val player: Vec3) {
                         note = annotationIterator!!.next()
                         val p = requireNotNull(note).position
                         cellKeys = nearbyCells(p.x + 0.5, p.y.toDouble(), p.z + 0.5)
-                        cellIndex = 0; anchorIterator = null; ends.clear(); best = null
+                        cellIndex = 0; anchorIterator = null; endIterator = null; best = null
+                        endMinimums = mutableMapOf(); ends = mutableMapOf()
                         remaining--
                         continue
                     }
                     if (anchorIterator?.hasNext() != true) {
                         if (cellIndex == cellKeys.size) {
-                            endIterator = ends.entries.iterator(); phase = Phase.SELECT_ENDS; continue
+                            if (phase == Phase.MINIMUM_ENDS) {
+                                phase = Phase.SEARCH; cellIndex = 0; anchorIterator = null
+                            } else {
+                                endIterator = ends.entries.iterator(); phase = Phase.SELECT_ENDS
+                            }
+                            continue
                         }
                         anchorIterator = cells[cellKeys[cellIndex++]].orEmpty().iterator()
                         continue
@@ -113,31 +134,34 @@ internal class GuidanceRouteWork(private val player: Vec3) {
                     val anchor = anchorIterator!!.next()
                     remaining--
                     val run = anchor.run
-                    if (run.traces.size < 2 || run.starts.isEmpty()) continue
                     val p = requireNotNull(note).position
                     val d = squared(anchor.trace.x - (p.x + 0.5), anchor.trace.y - p.y, anchor.trace.z - (p.z + 0.5))
                     if (d > 25.0) continue
+                    if (phase == Phase.MINIMUM_ENDS) {
+                        // An identical attachment still defines the minimum even if it cannot form a route.
+                        endMinimums[run] = minOf(endMinimums[run] ?: Double.POSITIVE_INFINITY, d)
+                        continue
+                    }
+                    val minimum = endMinimums[run] ?: continue
+                    if (minimum > 25.0 || abs(d - minimum) >= GuidanceEngine.ATTACHMENT_EPSILON) continue
                     val choice = closestStart(run, anchor.index) ?: continue
                     val old = ends[run]
-                    if (old == null || d < old.attachDistance - EPSILON ||
-                        abs(d - old.attachDistance) <= EPSILON &&
-                        (choice.distance < old.pathDistance - EPSILON ||
-                            abs(choice.distance - old.pathDistance) <= EPSILON &&
-                            (choice.start < old.start || choice.start == old.start && anchor.index < old.end))) {
-                        ends[run] = End(d, choice.distance, choice.start, anchor.index)
+                    if (old == null || choice.distance < old.pathDistance || choice.distance == old.pathDistance &&
+                        (choice.start < old.start || choice.start == old.start && anchor.index < old.end)) {
+                        ends[run] = End(choice.distance, choice.start, anchor.index)
                     }
                 }
                 Phase.SELECT_ENDS -> {
                     if (endIterator?.hasNext() != true) {
                         best?.let(ranked::add)
-                        note = null; phase = Phase.SEARCH; continue
+                        note = null; phase = Phase.MINIMUM_ENDS; continue
                     }
                     val (run, end) = endIterator!!.next()
                     remaining--
                     val candidate = Candidate(requireNotNull(note), run, end.start, end.end, end.pathDistance)
                     val previous = best
-                    if (previous == null || candidate.distance < previous.distance - EPSILON ||
-                        abs(candidate.distance - previous.distance) <= EPSILON &&
+                    if (previous == null || candidate.distance < previous.distance ||
+                        candidate.distance == previous.distance &&
                         (run.sequenceId.toString() < previous.run.sequenceId.toString() ||
                             run.sequenceId == previous.run.sequenceId && run.ordinal < previous.run.ordinal)) best = candidate
                 }
@@ -183,16 +207,26 @@ internal class GuidanceRouteWork(private val player: Vec3) {
     }
     private data class Anchor(val run: Run, val index: Int, val trace: FootTrace)
     private data class Start(val start: Int, val distance: Double)
-    private data class End(val attachDistance: Double, val pathDistance: Double, val start: Int, val end: Int)
+    private data class End(val pathDistance: Double, val start: Int, val end: Int)
     private data class Candidate(val note: TraceAnnotation, val run: Run, val start: Int, val end: Int, val distance: Double)
 
     private fun closestStart(run: Run, end: Int): Start? {
         val i = run.starts.binarySearch(end)
         val point = if (i >= 0) i else -(i + 1)
-        val options = listOf(point - 1, point, point + 1).filter { it in run.starts.indices }
-            .map { run.starts[it] }.filter { it != end }
-        return options.map { Start(it, abs(run.prefix[it] - run.prefix[end])) }
-            .minWithOrNull(compareBy<Start> { it.distance }.thenBy { it.start })
+        val target = run.prefix[end]
+        val left = if (point == 0) null else {
+            val prefix = run.prefix[run.starts[point - 1]]
+            var low = 0; var high = point - 1
+            // Equal-prefix starts are indistinguishable by length; the lowest index wins.
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (run.prefix[run.starts[mid]] < prefix) low = mid + 1 else high = mid
+            }
+            Start(run.starts[low], target - prefix)
+        }
+        val rightIndex = point + if (i >= 0) 1 else 0
+        val right = run.starts.getOrNull(rightIndex)?.let { Start(it, run.prefix[it] - target) }
+        return if (left != null && (right == null || left.distance <= right.distance)) left else right
     }
     private fun cell(x: Double, y: Double, z: Double) = Cell(floor(x / 5.0).toInt(), floor(y / 5.0).toInt(), floor(z / 5.0).toInt())
     private fun nearbyCells(x: Double, y: Double, z: Double): List<Cell> {
@@ -201,5 +235,4 @@ internal class GuidanceRouteWork(private val player: Vec3) {
             add(Cell(origin.x + dx, origin.y + dy, origin.z + dz)) }
     }
     private fun squared(x: Double, y: Double, z: Double) = x * x + y * y + z * z
-    companion object { private const val EPSILON = 1.0e-9 }
 }

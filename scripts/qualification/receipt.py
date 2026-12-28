@@ -3,7 +3,7 @@
 
 Examples (after explicit tier-specific approval, not as implicit authorization):
   python3 scripts/qualification/receipt.py freeze --tier verifyFast --task-graph build/qualification/graph.txt
-  python3 scripts/qualification/receipt.py verdict build/qualification/attempts/ID --status inconclusive --evidence logs/run.log
+  python3 scripts/qualification/receipt.py verdict build/qualification/attempts/ID --status inconclusive --evidence logs/run.log --reviewed --approval-reference APPROVAL
 """
 import argparse
 from datetime import datetime, timezone
@@ -14,6 +14,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import tempfile
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,8 +53,16 @@ def source_inventory(root):
     return dict(sorted(result.items()))
 
 
+def checkout_root(path):
+    supplied = path.resolve(strict=True)
+    root = Path(call(["git", "rev-parse", "--show-toplevel"], supplied)).resolve(strict=True)
+    if supplied != root:
+        raise ValueError(f"candidate must be the checkout root {root}, not {supplied}")
+    return root
+
+
 def candidate(root):
-    root = root.resolve(strict=True)
+    root = checkout_root(root)
     files = source_inventory(root)
     canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
     return {"root": str(root), "commit": call(["git", "rev-parse", "HEAD"], root),
@@ -82,25 +91,34 @@ def optional(command):
 
 def atomic_new_json(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as stream:
-        json.dump(content, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".partial", delete=False) as stream:
+            staged = Path(stream.name)
+            json.dump(content, stream, indent=2, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Same-directory hard link is an atomic create-only publication, never a replacement.
+        os.link(staged, path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def freeze(args):
     assert args.tier in json.loads(SUITE.read_text())["tiers"]
     graph = args.task_graph.resolve(strict=True)
     provider = args.provider.resolve(strict=True)
-    baselines = {}
-    for name, path in (("preRedesign", args.old_source), ("noTraces", args.no_traces)):
-        if path:
-            baselines[name] = candidate(path)
-    if args.tier == "performance" and set(baselines) != {"preRedesign", "noTraces"}:
+    current = checkout_root(ROOT)
+    baseline_roots = {name: checkout_root(path) for name, path in
+                      (("preRedesign", args.old_source), ("noTraces", args.no_traces)) if path}
+    if args.tier == "performance" and set(baseline_roots) != {"preRedesign", "noTraces"}:
         raise ValueError("performance freeze requires separate old-source and no-Traces repositories")
-    if len({str(ROOT.resolve()), *(item["root"] for item in baselines.values())}) != len(baselines) + 1:
+    if len({current, *baseline_roots.values()}) != len(baseline_roots) + 1:
         raise ValueError("candidate and baselines must be distinct workspaces")
+    baselines = {name: candidate(path) for name, path in baseline_roots.items()}
     configurations = [{"path": str(path.resolve(strict=True)), "sha256": digest(path.resolve())}
                       for path in args.config]
     run_id = str(uuid.uuid4())
@@ -111,7 +129,7 @@ def freeze(args):
         receipt = {
             "schema": "player-footprints-and-death-echoes-input-v1", "runId": run_id, "createdUtc": utc(),
             "tier": args.tier, "status": "FROZEN_UNRUN", "approved": False,
-            "suiteManifest": digest(SUITE), "source": candidate(ROOT), "baselines": baselines,
+            "suiteManifest": digest(SUITE), "source": candidate(current), "baselines": baselines,
             "provider": {"path": str(provider), "sha256": digest(provider)},
             "toolchain": {"java": optional(["java", "-version"]), "forge": "47.4.22",
                           "kotlinForForge": "4.12.0", "python": sys.version.split()[0]},
@@ -142,14 +160,15 @@ def verdict(args):
         if not path.is_file():
             raise ValueError(f"evidence must be an existing file: {path}")
         evidence.append({"path": str(path), "sha256": digest(path)})
-    if args.status == "passed" and (not evidence or not args.reviewed):
-        raise ValueError("cannot record pass without retained evidence and human review")
-    if not args.approval_reference:
+    if not evidence or not args.reviewed:
+        raise ValueError("cannot record a verdict without retained evidence and human review")
+    approval = args.approval_reference.strip() if isinstance(args.approval_reference, str) else ""
+    if not approval:
         raise ValueError("record the human's explicit approval reference for the actual execution tier")
     atomic_new_json(directory / "verdict.json", {
         "schema": "player-footprints-and-death-echoes-verdict-v1", "runId": frozen["runId"],
         "tier": frozen["tier"], "createdUtc": utc(), "status": args.status,
-        "approvalReference": args.approval_reference,
+        "approvalReference": approval,
         "operatorReviewed": args.reviewed, "evidence": evidence,
         "limitations": args.limitations,
         "warning": "Operator-reported verdict; this utility does not run or validate the tier. Missing checks are inconclusive."
