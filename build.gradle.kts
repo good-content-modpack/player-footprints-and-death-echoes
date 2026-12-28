@@ -132,6 +132,9 @@ sourceSets {
     }
 }
 
+// Give the separate native probes the same internal access as unit tests,
+// without exposing the receipt protocol as a public API.
+kotlin.target.compilations.getByName("gametest").associateWith(kotlin.target.compilations.getByName("main"))
 configurations["gametestImplementation"].extendsFrom(configurations["testImplementation"])
 configurations["echoPrototypeImplementation"].extendsFrom(configurations["implementation"])
 configurations["echoPrototypeRuntimeOnly"].extendsFrom(configurations["runtimeOnly"])
