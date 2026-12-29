@@ -45,18 +45,11 @@ object TraceGametestProbe {
         }
     }
 
-    /** Native note fixtures advance server ticks; never join archive futures on the game thread. */
-    private fun awaitNote(
-        helper: GameTestHelper, storage: TraceStorageManager,
-        submit: ((NoteMutationResult) -> Unit) -> NoteMutationResult,
-        committed: (com.goodcontent.footprintsanddeathechoes.domain.TraceAnnotation?) -> Unit,
-    ) {
-        var outcome: NoteMutationResult? = null
-        // GameTestServer runs uncapped: 180 one-millisecond polls can expire
-        // before the archive worker finishes discovery. Pace only stalled polls
-        // toward a normal 20 TPS tick, never waiting on a worker or adding polls.
-        val started = System.nanoTime()
-        var interval = 1_000_000L
+    // Uncapped GameTest ticks can exhaust 180 polls before cold archive discovery.
+    // Pace only stalled polls toward 20 TPS, never joining a worker or adding polls.
+    private class ArchivePoll(private val helper: GameTestHelper, private val storage: TraceStorageManager) {
+        private val started = System.nanoTime()
+        private var interval = 1_000_000L
         fun nextTick(stage: String, action: () -> Unit) {
             val sent = System.nanoTime()
             helper.runAfterDelay(1L) {
@@ -67,11 +60,20 @@ object TraceGametestProbe {
                 if (System.nanoTime() - started > 9_000_000_000L) {
                     val frontier = storage.outageFrontier()
                     storage.close()
-                    helper.fail("note admission and publication exceeded nine seconds: $stage, $frontier")
+                    helper.fail("archive poll exceeded nine seconds: $stage, $frontier")
                 }
                 action()
             }
         }
+    }
+
+    private fun awaitNote(
+        helper: GameTestHelper, storage: TraceStorageManager,
+        submit: ((NoteMutationResult) -> Unit) -> NoteMutationResult,
+        committed: (com.goodcontent.footprintsanddeathechoes.domain.TraceAnnotation?) -> Unit,
+    ) {
+        var outcome: NoteMutationResult? = null
+        val pacing = ArchivePoll(helper, storage)
         fun poll(remaining: Int) {
             try {
                 storage.tickFlush()
@@ -81,7 +83,7 @@ object TraceGametestProbe {
                     is NoteMutationResult.Rejected -> helper.assertTrue(false, "note publication rejected: ${result.reason}")
                     else -> {
                         helper.assertTrue(remaining > 0, "note publication did not complete: $result")
-                        nextTick("publication: $result") { poll(remaining - 1) }
+                        pacing.nextTick("publication: $result") { poll(remaining - 1) }
                     }
                 }
             } catch (failure: Throwable) { storage.close(); throw failure }
@@ -95,7 +97,7 @@ object TraceGametestProbe {
                     || initial == NoteMutationResult.Rejected(NoteRejectReason.STORAGE_CAPACITY)
                     || initial == NoteMutationResult.Rejected(NoteRejectReason.BUSY)) {
                     if (remaining <= 0) helper.fail("archive did not become readable: $initial, ${storage.outageFrontier()}")
-                    nextTick("admission: $initial") { attempt(remaining - 1) }
+                    pacing.nextTick("admission: $initial") { attempt(remaining - 1) }
                 } else {
                     helper.assertTrue(initial is NoteMutationResult.Pending, "note admission failed: $initial")
                     poll(remaining)
@@ -136,16 +138,21 @@ object TraceGametestProbe {
     }
 
     private fun awaitReadable(helper: GameTestHelper, storage: TraceStorageManager, position: BlockPos, done: () -> Unit) {
+        val pacing = ArchivePoll(helper, storage)
         fun poll(remaining: Int) {
-            val readable = try {
+            try {
                 storage.queryTraces(position, position)
-                true
-            } catch (_: TraceReadUnavailableException) { false }
-            if (readable) done()
-            else {
-                helper.assertTrue(remaining > 0, "native trace archive did not become readable at $position")
-                helper.runAfterDelay(1L) { poll(remaining - 1) }
+            } catch (pending: TraceReadUnavailableException) {
+                val stage = "native trace archive did not become readable at $position: ${pending.status}"
+                if (remaining <= 0) {
+                    val frontier = storage.outageFrontier()
+                    storage.close()
+                    helper.fail("$stage, $frontier")
+                }
+                pacing.nextTick(stage) { poll(remaining - 1) }
+                return
             }
+            done()
         }
         poll(180)
     }
