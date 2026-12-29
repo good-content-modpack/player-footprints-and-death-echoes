@@ -62,8 +62,7 @@ object TraceGametestProbe {
                 if (wait > 0) java.util.concurrent.locks.LockSupport.parkNanos(wait)
                 interval = minOf(interval * 2, 50_000_000L)
                 if (System.nanoTime() - started > 9_000_000_000L) {
-                    val frontier = storage.outageFrontier()
-                    onTimeout()
+                    val frontier = try { storage.outageFrontier() } finally { onTimeout() }
                     helper.fail("archive poll exceeded nine seconds: $stage, $frontier")
                 }
                 action()
@@ -74,10 +73,11 @@ object TraceGametestProbe {
     private fun awaitNote(
         helper: GameTestHelper, storage: TraceStorageManager,
         submit: ((NoteMutationResult) -> Unit) -> NoteMutationResult,
+        close: () -> Unit = storage::close,
         committed: (com.goodcontent.footprintsanddeathechoes.domain.TraceAnnotation?) -> Unit,
     ) {
         var outcome: NoteMutationResult? = null
-        val pacing = ArchivePoll(helper, storage)
+        val pacing = ArchivePoll(helper, storage, close)
         fun poll(remaining: Int) {
             try {
                 storage.tickFlush()
@@ -90,7 +90,7 @@ object TraceGametestProbe {
                         pacing.nextTick("publication: $result") { poll(remaining - 1) }
                     }
                 }
-            } catch (failure: Throwable) { storage.close(); throw failure }
+            } catch (failure: Throwable) { close(); throw failure }
         }
         fun attempt(remaining: Int) {
             try {
@@ -106,7 +106,7 @@ object TraceGametestProbe {
                     helper.assertTrue(initial is NoteMutationResult.Pending, "note admission failed: $initial")
                     poll(remaining)
                 }
-            } catch (failure: Throwable) { storage.close(); throw failure }
+            } catch (failure: Throwable) { close(); throw failure }
         }
         attempt(180)
     }
@@ -559,35 +559,22 @@ object TraceGametestProbe {
     @GameTest(batch = "footprints_and_death_echoes_note_03", template = "trace_arena", timeoutTicks = 220)
     @JvmStatic
     fun annotationOwnershipAndRevisionAreEnforced(helper: GameTestHelper) {
+        verifyDuplicatePollOwnership()
         val level = helper.level
-        val storage = TraceStorageManager(level, TracesConfig.common)
-        val service = AnnotationService(storage)
         val author = helper.makeMockSurvivalPlayer()
         val viewer = helper.makeMockSurvivalPlayer()
         val target = author.blockPosition().offset(1, 0, 0)
-        awaitNote(helper, storage,
-            { done -> service.submitCreate(level, author, UUID.randomUUID(), target, "first", "pin", 0x579DFF, null, done) },
-        ) { created ->
-            val id = requireNotNull(created).id
-            val pacing = ArchivePoll(helper, storage)
-            fun checkDuplicate(remaining: Int) {
-                storage.tickFlush()
-                val duplicate = service.submitCreate(level, author, UUID.randomUUID(), target,
-                    "duplicate", "pin", 0x579DFF, null) {}
-                if (duplicate == NoteMutationResult.Rejected(NoteRejectReason.BUSY)
-                    || duplicate == NoteMutationResult.Rejected(NoteRejectReason.STORAGE_UNAVAILABLE)) {
-                    helper.assertTrue(remaining > 0, "archive did not settle before duplicate check: $duplicate")
-                    pacing.nextTick("duplicate note: $duplicate") { checkDuplicate(remaining - 1) }
-                    return
-                }
-                helper.assertTrue(duplicate == NoteMutationResult.Rejected(NoteRejectReason.TARGET_BUSY),
-                    "one creator may only have one note per block: $duplicate")
+        val storage = TraceStorageManager(level, TracesConfig.common)
+        val service = AnnotationService(storage)
+        val close = onceOnServerThread(storage::close)
+
+        fun verifyOwnership(id: UUID) {
             helper.assertTrue(service.submitUpdate(level, viewer, UUID.randomUUID(), id, 1, "stolen", "pin", 0x579DFF, EchoMutation.KEEP, null) {} ==
                 NoteMutationResult.Rejected(NoteRejectReason.PERMISSION), "other players must not update notes")
             helper.assertTrue(service.submitDelete(level, viewer, UUID.randomUUID(), id, 1) {} ==
                 NoteMutationResult.Rejected(NoteRejectReason.PERMISSION), "other players must not delete notes")
             awaitNote(helper, storage,
-                { done -> service.submitUpdate(level, author, UUID.randomUUID(), id, 1, "second", "pin", 0x579DFF, EchoMutation.KEEP, null, done) },
+                { done -> service.submitUpdate(level, author, UUID.randomUUID(), id, 1, "second", "pin", 0x579DFF, EchoMutation.KEEP, null, done) }, close,
             ) { updated ->
                 helper.assertTrue(updated?.revision == 2, "owner update should increment revision")
                 helper.assertTrue(service.submitUpdate(level, author, UUID.randomUUID(), id, 1, "stale", "pin", 0x579DFF, EchoMutation.KEEP, null) {} ==
@@ -598,16 +585,26 @@ object TraceGametestProbe {
                     "nearby current revision should be acknowledged")
                 helper.assertTrue(service.seenRevision(viewer.uuid, id) == 2, "viewed revision should persist")
                 awaitNote(helper, storage,
-                    { done -> service.submitDelete(level, author, UUID.randomUUID(), id, 2, done) },
+                    { done -> service.submitDelete(level, author, UUID.randomUUID(), id, 2, done) }, close,
                 ) { deleted ->
                     try {
                         helper.assertTrue(deleted == null && storage.annotationById(id) == null, "owner delete must publish absent note")
                         pass(helper, "annotationOwnershipAndRevisionAreEnforced")
-                    } finally { storage.close() }
+                    } finally { close() }
                 }
             }
-            }
-            checkDuplicate(180)
+        }
+
+        awaitNote(helper, storage,
+            { done -> service.submitCreate(level, author, UUID.randomUUID(), target, "first", "pin", 0x579DFF, null, done) }, close,
+        ) { created ->
+            val id = requireNotNull(created).id
+            val pacing = ArchivePoll(helper, storage, close)
+            checkDuplicate(close, pacing::nextTick, { valid, message -> helper.assertTrue(valid, message) }, {
+                storage.tickFlush()
+                service.submitCreate(level, author, UUID.randomUUID(), target,
+                    "duplicate", "pin", 0x579DFF, null) {}
+            }) { verifyOwnership(id) }
         }
     }
 
