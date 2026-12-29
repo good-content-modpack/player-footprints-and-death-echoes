@@ -52,15 +52,23 @@ object TraceGametestProbe {
         committed: (com.goodcontent.footprintsanddeathechoes.domain.TraceAnnotation?) -> Unit,
     ) {
         var outcome: NoteMutationResult? = null
-        // GameTestServer can advance thousands of ticks per second. Yield a
-        // millisecond to the independent disk worker between unsuccessful polls.
-        // Keep the original shared 180-tick budget and cap elapsed time at 20 TPS.
+        // GameTestServer runs uncapped: 180 one-millisecond polls can expire
+        // before the archive worker finishes discovery. Pace only stalled polls
+        // toward a normal 20 TPS tick, never waiting on a worker or adding polls.
         val started = System.nanoTime()
-        fun nextTick(action: () -> Unit) {
+        var interval = 1_000_000L
+        fun nextTick(stage: String, action: () -> Unit) {
+            val sent = System.nanoTime()
             helper.runAfterDelay(1L) {
-                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L)
-                helper.assertTrue(System.nanoTime() - started <= 9_000_000_000L,
-                    "note admission and publication exceeded nine seconds")
+                val now = System.nanoTime()
+                val wait = minOf(interval - (now - sent), 9_000_000_000L - (now - started))
+                if (wait > 0) java.util.concurrent.locks.LockSupport.parkNanos(wait)
+                interval = minOf(interval * 2, 50_000_000L)
+                if (System.nanoTime() - started > 9_000_000_000L) {
+                    val frontier = storage.outageFrontier()
+                    storage.close()
+                    helper.fail("note admission and publication exceeded nine seconds: $stage, $frontier")
+                }
                 action()
             }
         }
@@ -73,7 +81,7 @@ object TraceGametestProbe {
                     is NoteMutationResult.Rejected -> helper.assertTrue(false, "note publication rejected: ${result.reason}")
                     else -> {
                         helper.assertTrue(remaining > 0, "note publication did not complete: $result")
-                        nextTick { poll(remaining - 1) }
+                        nextTick("publication: $result") { poll(remaining - 1) }
                     }
                 }
             } catch (failure: Throwable) { storage.close(); throw failure }
@@ -86,8 +94,8 @@ object TraceGametestProbe {
                 if (initial == NoteMutationResult.Rejected(NoteRejectReason.STORAGE_UNAVAILABLE)
                     || initial == NoteMutationResult.Rejected(NoteRejectReason.STORAGE_CAPACITY)
                     || initial == NoteMutationResult.Rejected(NoteRejectReason.BUSY)) {
-                    helper.assertTrue(remaining > 0, "archive did not become readable")
-                    nextTick { attempt(remaining - 1) }
+                    if (remaining <= 0) helper.fail("archive did not become readable: $initial, ${storage.outageFrontier()}")
+                    nextTick("admission: $initial") { attempt(remaining - 1) }
                 } else {
                     helper.assertTrue(initial is NoteMutationResult.Pending, "note admission failed: $initial")
                     poll(remaining)
