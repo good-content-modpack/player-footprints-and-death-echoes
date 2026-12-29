@@ -47,7 +47,11 @@ object TraceGametestProbe {
 
     // Uncapped GameTest ticks can exhaust 180 polls before cold archive discovery.
     // Pace only stalled polls toward 20 TPS, never joining a worker or adding polls.
-    private class ArchivePoll(private val helper: GameTestHelper, private val storage: TraceStorageManager) {
+    private class ArchivePoll(
+        private val helper: GameTestHelper,
+        private val storage: TraceStorageManager,
+        private val onTimeout: () -> Unit = { storage.close() },
+    ) {
         private val started = System.nanoTime()
         private var interval = 1_000_000L
         fun nextTick(stage: String, action: () -> Unit) {
@@ -59,7 +63,7 @@ object TraceGametestProbe {
                 interval = minOf(interval * 2, 50_000_000L)
                 if (System.nanoTime() - started > 9_000_000_000L) {
                     val frontier = storage.outageFrontier()
-                    storage.close()
+                    onTimeout()
                     helper.fail("archive poll exceeded nine seconds: $stage, $frontier")
                 }
                 action()
@@ -111,6 +115,7 @@ object TraceGametestProbe {
         helper: GameTestHelper, writer: TraceStorageManager, id: UUID, revision: Int, bytes: ByteArray, done: () -> Unit,
     ) {
         val reader = TraceStorageManager(helper.level, TracesConfig.common)
+        val pacing = ArchivePoll(helper, reader) { reader.close(); writer.close() }
         fun check(remaining: Int) {
             try {
                 reader.tickSummaries()
@@ -118,13 +123,14 @@ object TraceGametestProbe {
                 helper.assertTrue(reopened?.annotationRevision == revision && reopened?.encodedClip?.contentEquals(bytes) == true,
                     "fresh v4 shard reader must recover the durably published note+echo")
                 reader.close()
-                done()
-            } catch (_: TraceReadUnavailableException) {
+            } catch (pending: TraceReadUnavailableException) {
                 if (remaining <= 0) {
                     reader.close(); writer.close()
-                    helper.assertTrue(false, "fresh v4 reader did not become available")
-                } else helper.runAfterDelay(1L) { check(remaining - 1) }
+                    helper.assertTrue(false, "fresh v4 reader did not become available: ${pending.status}")
+                } else pacing.nextTick("reopen echo: ${pending.status}") { check(remaining - 1) }
+                return
             } catch (failure: Throwable) { reader.close(); writer.close(); throw failure }
+            try { done() } catch (failure: Throwable) { writer.close(); throw failure }
         }
         check(120)
     }
@@ -162,17 +168,23 @@ object TraceGametestProbe {
     fun footTrafficProbeIsReadOnly(helper: GameTestHelper) {
         val level = helper.level
         val storage = TracesMod.getRuntime(level.server).storage(level)
+        // The runtime, not this probe, owns the level's shared storage manager.
+        probeTraffic(helper, storage, ArchivePoll(helper, storage) {})
+    }
+
+    private fun probeTraffic(helper: GameTestHelper, storage: TraceStorageManager, pacing: ArchivePoll) {
+        val level = helper.level
         val query = com.goodcontent.footprintsanddeathechoes.logic.TraceQueryService()
         // An isolated shard keeps local/regional totals exact; server total includes any other fixtures.
         val origin = BlockPos(100_096, 64, 100_096)
         val baseline = try { query.trafficPotential(level, origin) }
-        catch (_: TraceReadUnavailableException) {
-            helper.runAfterDelay(1L) { footTrafficProbeIsReadOnly(helper) }
+        catch (pending: TraceReadUnavailableException) {
+            pacing.nextTick("traffic baseline: ${pending.status}") { probeTraffic(helper, storage, pacing) }
             return
         }
         if (!baseline.globalReady) {
             // Archive-wide summaries advance on server ticks; a pending result is never zero.
-            helper.runAfterDelay(1L) { footTrafficProbeIsReadOnly(helper) }
+            pacing.nextTick("traffic baseline summary") { probeTraffic(helper, storage, pacing) }
             return
         }
         helper.assertTrue(baseline.traceCount == 0 && baseline.regionalSurvivingStrength == 0f, "fixture shard must be empty")
@@ -188,12 +200,12 @@ object TraceGametestProbe {
         val potential = try { query.trafficPotential(level, origin) }
         catch (_: TraceReadUnavailableException) {
             helper.assertTrue(remaining > 0, "probe local archive did not become ready")
-            helper.runAfterDelay(1L) { verifyWhenReady(remaining - 1) }
+            pacing.nextTick("traffic local archive") { verifyWhenReady(remaining - 1) }
             return
         }
         if (!potential.globalReady) {
             helper.assertTrue(remaining > 0, "archive-wide probe summary did not become ready")
-            helper.runAfterDelay(1L) { verifyWhenReady(remaining - 1) }
+            pacing.nextTick("traffic archive summary") { verifyWhenReady(remaining - 1) }
             return
         }
         helper.assertTrue(potential.traceCount == 1 && potential.aliveCount == 1 && potential.sequenceCount == 1, "exact local counts")
@@ -557,6 +569,7 @@ object TraceGametestProbe {
             { done -> service.submitCreate(level, author, UUID.randomUUID(), target, "first", "pin", 0x579DFF, null, done) },
         ) { created ->
             val id = requireNotNull(created).id
+            val pacing = ArchivePoll(helper, storage)
             fun checkDuplicate(remaining: Int) {
                 storage.tickFlush()
                 val duplicate = service.submitCreate(level, author, UUID.randomUUID(), target,
@@ -564,7 +577,7 @@ object TraceGametestProbe {
                 if (duplicate == NoteMutationResult.Rejected(NoteRejectReason.BUSY)
                     || duplicate == NoteMutationResult.Rejected(NoteRejectReason.STORAGE_UNAVAILABLE)) {
                     helper.assertTrue(remaining > 0, "archive did not settle before duplicate check: $duplicate")
-                    helper.runAfterDelay(1L) { checkDuplicate(remaining - 1) }
+                    pacing.nextTick("duplicate note: $duplicate") { checkDuplicate(remaining - 1) }
                     return
                 }
                 helper.assertTrue(duplicate == NoteMutationResult.Rejected(NoteRejectReason.TARGET_BUSY),
@@ -771,6 +784,12 @@ object TraceGametestProbe {
             ))
             player.tickCount = 40
             player.setPos(origin.x.toDouble(), origin.y.toDouble(), origin.z.toDouble())
+            fun cleanupJourney() {
+                MinecraftForge.EVENT_BUS.unregister(recorder)
+                TraceEpisodes.forget(player)
+                storage.close()
+            }
+            val pacing = ArchivePoll(helper, storage, ::cleanupJourney)
             fun checkWhenReadable(remaining: Int) {
                 var scheduled = false
                 try {
@@ -779,7 +798,7 @@ object TraceGametestProbe {
                     TraceEpisodes.checkReturn(player, storage)
                     if (recorder.events.size == 1) {
                         helper.assertTrue(remaining > 0, "return must publish after the archive becomes readable")
-                        helper.runAfterDelay(1L) { checkWhenReadable(remaining - 1) }
+                        pacing.nextTick("journey return") { checkWhenReadable(remaining - 1) }
                         scheduled = true
                         return
                     }
@@ -794,11 +813,7 @@ object TraceGametestProbe {
                         "event must retain the journey origin")
                     pass(helper, "traceJourneyEventsAreCorrelatedAndPublishedOnce")
                 } finally {
-                    if (!scheduled) {
-                        MinecraftForge.EVENT_BUS.unregister(recorder)
-                        TraceEpisodes.forget(player)
-                        storage.close()
-                    }
+                    if (!scheduled) cleanupJourney()
                 }
             }
             checkWhenReadable(180)
