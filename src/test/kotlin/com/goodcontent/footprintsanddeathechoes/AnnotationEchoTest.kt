@@ -35,6 +35,28 @@ import java.util.UUID
 import kotlin.random.Random
 
 class AnnotationEchoTest {
+    @Test
+    fun scoutingForcesSightWithoutChangingThePlayersToggle() {
+        com.goodcontent.footprintsanddeathechoes.config.TracesConfig.clientSpec.setConfig(
+            com.electronwill.nightconfig.core.CommentedConfig.inMemory())
+        val state = TracesClientState
+        val prior = state.overlayEnabled
+        try {
+            for (preference in listOf(false, true)) {
+                state.overlayEnabled = preference
+                state.scouting = true
+                check(state.overlayEnabled)
+                state.toggleOverlay()
+                check(state.overlayEnabled)
+                state.scouting = false
+                check(state.overlayEnabled == preference)
+            }
+        } finally {
+            state.scouting = false
+            state.overlayEnabled = prior
+        }
+    }
+
     private fun frame(x: Float, channel: Float = x): EchoFrame = EchoFrame(
         EchoRoot(x, x / 2f, -x, x / 10f, -x / 10f), FloatArray(EchoClip.BONE_CHANNEL_COUNT) { index ->
             if (index % EchoClip.CHANNELS_PER_BONE >= 6) 1f else channel

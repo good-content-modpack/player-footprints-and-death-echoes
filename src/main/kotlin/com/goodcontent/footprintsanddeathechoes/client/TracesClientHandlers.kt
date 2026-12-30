@@ -42,6 +42,13 @@ object TracesClientHandlers {
     internal const val REVEAL_QUERY_INTERVAL_TICKS = 5
     internal const val HIDDEN_QUERY_INTERVAL_TICKS = 100
     private val queryCadence = TraceQueryCadence()
+    private val scoutStatus by lazy {
+        try {
+            Class.forName("com.goodcontent.scoutyourspawn.client.ClientForgeEvents").getMethod("scouting")
+        } catch (_: ReflectiveOperationException) {
+            null // Scout Your Spawn is optional.
+        }
+    }
 
     @SubscribeEvent
     @JvmStatic
@@ -68,7 +75,7 @@ object TracesClientHandlers {
 
     private fun applyTraceInput(mc: Minecraft) {
         val actions = traceInput(inputContextAvailable(mc))
-        if (actions.toggle) {
+        if (actions.toggle && !TracesClientState.scouting) {
             TracesClientState.toggleOverlay()
             queryCadence.reset()
             mc.player?.displayClientMessage(
@@ -130,6 +137,11 @@ object TracesClientHandlers {
         com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.clientTick(mc)
         if (mc.level?.let { TracesClientState.invalidateOtherDimension(it.dimension().location().toString()) } == true) queryCadence.reset()
         AnnotationDrafts.observeContext()
+        val scouting = mc.player?.isSpectator == true && scoutStatus?.invoke(null) == true
+        if (scouting != TracesClientState.scouting) {
+            TracesClientState.scouting = scouting
+            queryCadence.reset()
+        }
         applyTraceInput(mc)
         TraceSightOverlayRenderer.updateTarget(
             TracesClientState.overlayEnabled && mc.level != null && mc.player != null && mc.screen == null,
@@ -163,6 +175,7 @@ object TracesClientHandlers {
     fun onLogout(_event: ClientPlayerNetworkEvent.LoggingOut) {
         TracesClientRenderer.releaseGeometry()
         com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRecorder.disconnect()
+        TracesClientState.scouting = false
         TracesClientState.clearTraceTiles()
         AnnotationDrafts.disconnect()
         TraceObservations.reset()

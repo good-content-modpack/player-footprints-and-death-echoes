@@ -57,6 +57,14 @@ object TracesClientState {
 
     @Volatile
     var overlayEnabled: Boolean = TracesConfig.client.enableRevealDefault.get()
+        get() = scouting || field
+
+    internal var scouting = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!overlayEnabled) annotationPlayback.onSightClosed()
+        }
 
     @Volatile
     var lastUnseenAnnotationCount: Int = 0
@@ -459,6 +467,7 @@ object TracesClientState {
     }
 
     fun toggleOverlay() {
+        if (scouting) return
         overlayEnabled = !overlayEnabled
         if (!overlayEnabled) annotationPlayback.onSightClosed()
     }
