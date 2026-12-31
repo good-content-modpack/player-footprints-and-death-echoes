@@ -3,18 +3,36 @@ package com.goodcontent.footprintsanddeathechoes.client
 import com.goodcontent.footprintsanddeathechoes.network.CampaignApproach
 import com.goodcontent.footprintsanddeathechoes.network.CampaignMark
 import net.minecraft.core.BlockPos
+import net.minecraft.core.Direction
+import com.goodcontent.footprintsanddeathechoes.domain.CampaignSource
+import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
 import net.minecraft.world.phys.Vec3
 
 /** Geometry is built at subscription update, not on each rendered frame. */
-internal class CampaignDecal(val feet: BlockPos, val color: Int, val quads: List<SurfaceQuad>) {
+class CampaignDecal(val feet: BlockPos, val color: Int, val quads: List<SurfaceQuad>) {
     val bounds = net.minecraft.world.phys.AABB(feet).inflate(0.01)
 
     companion object {
         const val ALPHA = 0.90f
 
-        fun build(route: CampaignApproach, login: Long, window: Long): List<CampaignDecal> {
+        internal fun fromArchive(trace: VisibleTraceDto, color: Int): CampaignDecal? {
+            val kind = when (CampaignSource.of(trace.owner?.id)) {
+                CampaignSource.ORIGIN -> CampaignMark.Kind.ORIGIN
+                CampaignSource.STEP -> CampaignMark.Kind.STEP
+                CampaignSource.SPAWN -> CampaignMark.Kind.SPAWN
+                else -> return null
+            }
+            val feet = BlockPos.containing(trace.x, trace.y, trace.z)
+            val mark = CampaignMark(feet, Direction.fromYRot(trace.facingYaw.toDouble()), kind)
+            return decal(mark, color)
+        }
+
+        internal fun build(route: CampaignApproach, login: Long, window: Long): List<CampaignDecal> {
             val color = TraceRecencyPalette.campaign(route.createdAt, login, window)
-            return route.marks.map { mark ->
+            return route.marks.map { decal(it, color) }
+        }
+
+        private fun decal(mark: CampaignMark, color: Int): CampaignDecal {
                 val center = Vec3.atBottomCenterOf(mark.feet).add(0.0, 0.006, 0.0)
                 val dx = mark.forward.stepX
                 val dz = mark.forward.stepZ
@@ -34,8 +52,7 @@ internal class CampaignDecal(val feet: BlockPos, val color: Int, val quads: List
                         CampaignMark.Kind.STEP -> Unit
                     }
                 }
-                CampaignDecal(mark.feet, color, quads)
-            }
+                return CampaignDecal(mark.feet, color, quads)
         }
     }
 }

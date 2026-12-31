@@ -55,6 +55,7 @@ object TracesClientState {
     private val annotationPlayback = AnnotationEchoPlayback()
     private val locallyAcknowledged = ViewedRetryGate<Pair<String, Int>>()
 
+    init { TraceLayers.restore(TracesConfig.client.hiddenLayers.get()) }
     @Volatile
     var overlayEnabled: Boolean = TracesConfig.client.enableRevealDefault.get()
         get() = scouting || field

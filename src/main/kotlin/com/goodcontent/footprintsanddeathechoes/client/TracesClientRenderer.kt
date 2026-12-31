@@ -148,16 +148,19 @@ object TracesClientRenderer {
         )
         val labelDistance = TracesConfig.client.annotationLabelDistance.get().toDouble()
         fun showsLabel(item: VisibleAnnotationDto) = annotationLabelInRange(cameraPosition, item.x, item.y, item.z, labelDistance)
-        val annotations = selectDrawableAnnotations(TracesClientState.visibleAnnotations(), MAX_LABELS,
+        val notes = TraceLayers.shown(TraceLayer.NOTES)
+        val annotations = selectDrawableAnnotations(if (notes) TracesClientState.visibleAnnotations() else emptyList(), MAX_LABELS,
             { item -> (item.icon.isNotEmpty() || item.text.isNotEmpty() && showsLabel(item)) &&
                 visible(BlockPos(item.x, item.y, item.z), camera, event, distance) },
             { item -> player.distanceToSqr(item.x + 0.5, item.y + 0.5, item.z + 0.5) },
             { item -> annotationQuad(level, item) })
         val guidance = TracesClientState.visibleGuidance()
-        val bloodPools = TracesClientState.visibleBloodPools()
-        val deathEchoes = TracesClientState.visibleDeathEchoes()
-        val noteEchoes = TracesClientState.playingAnnotationEchoes(player.position(), nowMillis, traceSightVisible = true)
-        val campaign = TracesClientState.campaignDecals(level.dimension().location().toString())
+        val deaths = TraceLayers.shown(TraceLayer.DEATHS)
+        val bloodPools = if (deaths) TracesClientState.visibleBloodPools() else emptyList()
+        val deathEchoes = if (deaths) TracesClientState.visibleDeathEchoes() else emptyList()
+        val noteEchoes = TracesClientState.playingAnnotationEchoes(player.position(), nowMillis, traceSightVisible = notes)
+        val campaign = if (TraceLayers.shown(TraceLayer.PILLAGERS))
+            TracesClientState.campaignDecals(level.dimension().location().toString()) else emptyList()
         if (campaign.isEmpty() && footprintData.cells.isEmpty() && annotations.isEmpty() && guidance.isEmpty() && bloodPools.isEmpty() && deathEchoes.isEmpty() && noteEchoes.isEmpty()) return
 
         val pose = event.poseStack
@@ -178,7 +181,8 @@ object TracesClientRenderer {
                 submitted++
             }
             buffer.endBatch(TracesRenderTypes.bloodPools)
-            val guidanceSegments = guidanceSegments(level, guidance, player.position())
+            val guidanceSegments = if (TraceLayers.shown(TraceLayer.GUIDANCE))
+                guidanceSegments(level, guidance, player.position()) else emptyMap()
             val guidanceConsumer = buffer.getBuffer(TracesRenderTypes.guidance)
             val animationSeconds = renderSeconds(level.gameTime, event.partialTick)
             val guidanceSeconds = guidanceAnimationTime(animationSeconds, TracesConfig.client.guidancePulseSpeed.get())
@@ -186,26 +190,39 @@ object TracesClientRenderer {
                 if (visibleGuidanceSegment(segment.bounds, cameraPosition, distance, event.frustum::isVisible))
                     emitGuidanceSegment(guidanceConsumer, pose.last().pose(), segment, cameraPosition, guidanceSeconds, traceVisibility)
             }
+            val sharedApproach = mutableListOf<CampaignDecal>()
             footprintData.cells.forEach cellLoop@{ cell ->
                 val cellDistance = distance + FootprintRenderCache.CELL_SIZE_BLOCKS
                 if (camera.position.distanceToSqr(cell.bounds.center) > cellDistance * cellDistance ||
                     !event.frustum.isVisible(cell.bounds)
                 ) return@cellLoop
                 cell.footprints.forEach footprintLoop@{ cached ->
+                    val trace = cached.mark.trace
+                    if (!TraceLayers.footprint(trace.owner?.id, player.uuid, trace.own)) return@footprintLoop
                     if (camera.position.distanceToSqr(cached.bounds.center) > distance * distance) return@footprintLoop
-                    emitQuad(
-                        buffer.getBuffer(TracesRenderTypes.trace(cached.mark.trace.kind)), pose.last().pose(), cached.quad, cameraPosition,
-                        TraceSightOverlayModel.scaledAlpha(cached.mark.alpha, traceVisibility), cached.mark.color, FULL_BRIGHT,
-                    )
+                    cached.chevron?.let {
+                        sharedApproach += it
+                        return@footprintLoop
+                    }
+                    val consumer = buffer.getBuffer(TracesRenderTypes.trace(trace.kind))
+                    val alpha = TraceSightOverlayModel.scaledAlpha(cached.mark.alpha, traceVisibility)
+                    for (quad in cached.quads) {
+                        emitQuad(consumer, pose.last().pose(), quad, cameraPosition, alpha, cached.mark.color, FULL_BRIGHT)
+                    }
                     drawable++
                     submitted++
                 }
             }
             TracesRenderTypes.traceTypes.forEach(buffer::endBatch)
             // Separate, last footprint batch: keep terrain depth testing, never sort behind player marks.
-            if (campaign.isNotEmpty()) {
+            if (campaign.isNotEmpty() || sharedApproach.isNotEmpty()) {
                 val consumer = buffer.getBuffer(TracesRenderTypes.footprints)
                 val alpha = TraceSightOverlayModel.scaledAlpha(CampaignDecal.ALPHA, traceVisibility)
+                for (mark in sharedApproach) {
+                    for (quad in mark.quads) emitQuad(consumer, pose.last().pose(), quad, cameraPosition, alpha, mark.color, FULL_BRIGHT)
+                    drawable++
+                    submitted++
+                }
                 for (mark in campaign) {
                     val feet = mark.feet
                     if (camera.position.distanceToSqr(feet.x + 0.5, feet.y.toDouble(), feet.z + 0.5) > distance * distance ||

@@ -25,7 +25,7 @@ data class CampaignApproach(val createdAt: Long, val marks: List<CampaignMark>) 
     }
 
     companion object {
-        const val MAX_POINTS = 1536 // VirtualCampaignRouting witness cap
+        const val MAX_POINTS = 1536 // Per nearby response, not a route length limit
 
         fun decode(buf: FriendlyByteBuf): CampaignApproach {
             val time = buf.readVarLong()

@@ -1,6 +1,10 @@
 package com.goodcontent.footprintsanddeathechoes.client
 
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
+import com.goodcontent.footprintsanddeathechoes.domain.TraceKind
+import com.goodcontent.footprintsanddeathechoes.domain.CampaignSource
+import net.minecraft.world.phys.Vec3
+import java.util.UUID
 import net.minecraft.world.level.Level
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
@@ -8,7 +12,8 @@ import net.minecraft.world.level.block.Block
 import net.minecraft.world.phys.AABB
 import kotlin.math.floor
 
-data class CachedFootprint(val mark: TraceVisualMark, val quad: SurfaceQuad, val bounds: AABB)
+data class CachedFootprint(val mark: TraceVisualMark, val quads: List<SurfaceQuad>, val bounds: AABB,
+                           val chevron: CampaignDecal? = null)
 data class FootprintCellKey(val x: Int, val z: Int) : Comparable<FootprintCellKey> {
     override fun compareTo(other: FootprintCellKey): Int = compareValuesBy(this, other, FootprintCellKey::x, FootprintCellKey::z)
 }
@@ -56,6 +61,28 @@ object FootprintRenderCache {
         loginTime = session
         recencyWindow = window
         return data
+    }
+
+    internal const val OWNER_RADIUS = 128
+
+    internal fun loadedOwners(level: Level, origin: Vec3, viewer: UUID): Int? {
+        if (levelIdentity !== level) return null
+        // Include a margin for the lateral offset between a trace anchor and its rendered bounds.
+        val reach = OWNER_RADIUS + 1.0
+        val nearby = data.cells.asSequence().filter { it.bounds.distanceToSqr(origin) <= reach * reach }
+            .flatMap { it.footprints.asSequence() }.map { it.mark.trace }
+        return countOwners(nearby, origin, viewer)
+    }
+
+    internal fun countOwners(traces: Sequence<VisibleTraceDto>, origin: Vec3, viewer: UUID): Int {
+        val owners = hashSetOf<UUID>()
+        for (trace in traces) {
+            val id = trace.owner?.id ?: continue
+            if (trace.kind != TraceKind.FOOTPRINT || id in owners || CampaignSource.of(id) != null) continue
+            if (origin.distanceToSqr(trace.x, trace.y, trace.z) <= OWNER_RADIUS * OWNER_RADIUS &&
+                TraceLayers.footprint(id, viewer, trace.own)) owners.add(id)
+        }
+        return owners.size
     }
 
     fun invalidateCell(chunkX: Int, chunkZ: Int) {
@@ -163,6 +190,8 @@ object FootprintRenderCache {
         }
         include(support)
         for (direction in Direction.entries) include(support.relative(direction))
+        // A rotated shoe can straddle a corner, including the diagonally adjacent block.
+        for (dx in -1..1 step 2) for (dz in -1..1 step 2) include(support.offset(dx, 0, dz))
         return hash
     }
 
@@ -181,7 +210,17 @@ object FootprintRenderCache {
                     mark.width.toDouble(), mark.length.toDouble(),
                 )
                     ?: return@mapNotNull null
-                CachedFootprint(mark, quad, bounds(quad))
+                val chevron = CampaignDecal.fromArchive(mark.trace, mark.color)
+                val quads = if (chevron == null && mark.trace.kind == TraceKind.FOOTPRINT) {
+                    val support = mark.trace.support ?: return@mapNotNull null
+                    fun clip(piece: SurfaceQuad) = FootprintClipper.clip(piece, support.position.y, mark.trace.y) { pos ->
+                        if (!level.hasChunkAt(pos)) null else level.getBlockState(pos).getCollisionShape(level, pos)
+                    }
+                    if (CampaignSource.of(mark.trace.owner?.id) == CampaignSource.MEMBER)
+                        FootprintClipper.campaignTread(quad).flatMap(::clip) else clip(quad)
+                } else listOf(quad)
+                if (quads.isEmpty()) return@mapNotNull null
+                CachedFootprint(mark, quads, chevron?.bounds ?: bounds(quad), chevron)
             }
 
     private fun publish(started: Long) {

@@ -33,7 +33,7 @@ internal fun nextTraceTileWireRevision(lastSent: Long?, previousStorageRevision:
 
 object TracesNetwork {
     private val logger = LogUtils.getLogger()
-    internal const val PROTOCOL = "footprints_and_death_echoes_v14"
+    internal const val PROTOCOL = "footprints_and_death_echoes_v15"
     private val streamer by lazy {
         TraceServerStream(
             send = { player, packet -> channel.send(PacketDistributor.PLAYER.with { player }, packet) },
@@ -121,7 +121,8 @@ object TracesNetwork {
                 subscriptionGeneration = subscription.generation,
                 dimension = dimension,
                 loginGameTime = subscription.loginGameTime,
-                campaignApproach = com.goodcontent.footprintsanddeathechoes.server.CampaignTraces.query(sender, pos, blockRadius),
+                // Only shard evidence participates in erosion. Never replay unexpiring player NBT.
+                campaignApproach = null,
             )
             if (java.lang.Boolean.getBoolean("traces.visualValidation")) {
                 logger.debug(

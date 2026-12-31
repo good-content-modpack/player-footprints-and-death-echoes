@@ -440,9 +440,12 @@ class TraceStorageManager(
     fun pendingBlockCleanupCount(x: Int, z: Int): Int = 0
     fun queryTraceTile(x: Int, z: Int) = traceTileSnapshot(x, z).traces
 
+    // Tile subscribers see all evidence; player traffic, discovery and return queries do not count campaigns.
     fun queryTraces(min: BlockPos, max: BlockPos): List<FootTrace> = query(min, max) { it.nearbyFootTraces(min, max) }
+        .filter { com.goodcontent.footprintsanddeathechoes.domain.CampaignSource.of(it.sourcePlayerInternal) == null }
     fun queryTracesAfter(min: BlockPos, max: BlockPos, after: Long): List<FootTrace> =
         query(min, max) { it.nearbyFootTracesAfter(min, max, after) }
+            .filter { com.goodcontent.footprintsanddeathechoes.domain.CampaignSource.of(it.sourcePlayerInternal) == null }
     fun queryAnnotations(min: BlockPos, max: BlockPos): List<TraceAnnotation> =
         query(min, max) { it.nearbyAnnotations(min, max) }
     private fun <T> query(min: BlockPos, max: BlockPos, select: (TraceShardState) -> List<T>): List<T> {

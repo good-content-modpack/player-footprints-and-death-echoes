@@ -49,6 +49,8 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private val log = LogUtils.getLogger()
     private val storages = ConcurrentHashMap<String, TraceStorageManager>()
     private val captureServices = ConcurrentHashMap<String, CaptureService>()
+    private val campaigns = mutableMapOf<String, CampaignCapture>()
+    internal fun campaign(level: ServerLevel) = campaigns.getOrPut(levelKey(level)) { CampaignCapture() }
     private val annotationServices = ConcurrentHashMap<String, AnnotationService>()
     private val erosionServices = ConcurrentHashMap<String, ErosionService>()
     private val guidanceServices = ConcurrentHashMap<String, GuidanceService>()
@@ -96,6 +98,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
         var aggregateVisits = 4096
         for (index in levels.indices) {
             val level = levels[(index + start) % levels.size]
+            campaigns[levelKey(level)]?.flush(storage(level), level.gameTime)
             aggregateVisits -= storages[levelKey(level)]?.tickSummaries(aggregateVisits) ?: 0
         }
         var erosionVisits = ErosionService.MAX_RECORDS_PER_TICK
@@ -629,6 +632,14 @@ class TraceServerRuntime(val server: MinecraftServer) {
 
     fun close() {
         if (stopping) return
+        // Finish admitting an approach spread over several ticks before closing shard admission.
+        val draining = server.allLevels.mapNotNull { level ->
+            campaigns[levelKey(level)]?.let { Triple(it, storage(level), level.gameTime) }
+        }
+        if (draining.isNotEmpty() && !drainArchiveBeforeShutdown(System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2)) {
+                draining.map { (capture, store, time) -> store.pollCompletions(); capture.flush(store, time) }.all { it }
+            }) log.warn("Some incidental campaign marks could not be admitted before shutdown")
+        campaigns.clear()
         stopping = true
         val active = storages.values.toList()
         active.forEach { it.stopAdmission() }

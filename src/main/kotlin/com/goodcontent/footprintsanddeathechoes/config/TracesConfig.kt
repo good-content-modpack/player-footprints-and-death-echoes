@@ -12,7 +12,7 @@ object TracesConfig {
     val clientSpec: ForgeConfigSpec = clientBuilder.build()
 
     class Common(builder: ForgeConfigSpec.Builder) {
-        val campaignApproaches = builder.comment("Record and show each participant's latest virtual pillager approach in Trace Sight.")
+        val campaignApproaches = builder.comment("Record shared incursion approaches and member footprints in Trace Sight.")
             .define("campaignApproaches", true)
         val saveQueueMax = builder.defineInRange("saveQueueMax", 64, 1, 4096)
         val saveQueueBytes = builder.comment("Server-wide queued archive bytes. The 128 MiB minimum fits a full shard and a reconciliation read.")
@@ -46,12 +46,14 @@ object TracesConfig {
 
     class Client(builder: ForgeConfigSpec.Builder) {
         val enableRevealDefault = builder.define("revealByDefault", false)
+        val hiddenLayers = builder.comment("Trace Sight layers hidden locally, as comma-separated layer names.")
+            .define("hiddenLayers", "")
         val guidanceStrengthFloor = builder.comment("Obsolete. Connected server route geometry has no client strength floor.").defineInRange("guidanceStrengthFloor", 0.03, 0.0, 1.0)
         val referenceDensity = builder.comment("Obsolete. Footprints use fixed-opacity recency and surface treatment.").defineInRange("referenceDensity", 8.0, 1.0, 64.0)
         val minVisibleAlpha = builder.comment("Obsolete. Footprints use fixed alpha before overlay visibility is applied.").defineInRange("minVisibleAlpha", 0.07, 0.0, 1.0)
         val maxRenderDistance = builder.comment("Requested trace sight radius in chunks; the server applies its own cap.")
             .defineInRange("maxRenderDistance", 16, 2, 32)
-        val recencyWindowMinutes = builder.comment("Minutes represented by each side of the login-relative trace color gradient.")
+        val recencyWindowMinutes = builder.comment("Minutes on either side of login for campaign colors. Player colors are fixed.")
             .defineInRange("recencyWindowMinutes", 20, 1, 240)
         val guidancePulseSpeed = builder.comment("Animated guidance speed, relative to the default 0.08.").defineInRange("guidancePulseSpeed", 0.08, 0.01, 1.0)
         val annotationLabelDistance = builder.comment("Maximum text label distance in blocks; icons use the trace sight radius.").defineInRange("annotationLabelDistance", 18, 4, 64)

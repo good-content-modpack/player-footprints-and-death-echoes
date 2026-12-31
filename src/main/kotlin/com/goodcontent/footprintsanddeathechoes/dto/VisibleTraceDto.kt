@@ -5,8 +5,9 @@ import com.goodcontent.footprintsanddeathechoes.domain.TraceKind
 import com.goodcontent.footprintsanddeathechoes.domain.TraceSupport
 
 /** Public attribution only: no skin properties or unrelated profiles are sent. */
-data class TraceOwner(val id: java.util.UUID, val name: String? = null) {
+data class TraceOwner(val id: java.util.UUID, val name: String? = null, val trailRgb: Int = 0) {
     init {
+        require(trailRgb in 0..0xffffff) { "invalid trail color" } // zero means no server assignment
         require(id != java.util.UUID(0L, 0L)) { "invalid trace owner UUID" }
         require(name == null || name.matches(Regex("[A-Za-z0-9_]{1,16}"))) { "invalid trace owner name" }
     }

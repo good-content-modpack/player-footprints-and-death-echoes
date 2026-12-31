@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test
 import java.util.UUID
 
 class TraceObservationTest {
-    private val alice = TraceOwner(UUID(1, 1), "Alice")
+    private val alice = TraceOwner(UUID(1, 1), "Alice", 0xF0C735)
     private val bob = TraceOwner(UUID(2, 2), "Bob")
     private fun mark(owner: TraceOwner? = alice) = VisibleTraceDto("", "", MovementClass.entries.first(), 1.0, 64.0, 1.0, 0f, 1f, 0, owner = owner)
     private fun packet(marks: List<VisibleTraceDto>) = TraceTileSnapshotPacket(1, "minecraft:overworld", 0, 0, 1, 0, 1, marks)
@@ -47,7 +47,10 @@ class TraceObservationTest {
         val buffer = FriendlyByteBuf(Unpooled.buffer())
         try {
             assertThrows(IllegalArgumentException::class.java) {
-                packet(listOf(mark(), mark(TraceOwner(alice.id, "NotAlice")))).encode(buffer)
+                packet(listOf(mark(), mark(alice.copy(name = "NotAlice")))).encode(buffer)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                packet(listOf(mark(), mark(alice.copy(trailRgb = 0xAABBCC)))).encode(buffer)
             }
         } finally { buffer.release() }
     }
@@ -64,7 +67,7 @@ class TraceObservationTest {
         }
         val buffer = FriendlyByteBuf(Unpooled.buffer())
         try {
-            header(buffer, 1); buffer.writeUUID(alice.id); buffer.writeBoolean(false)
+            header(buffer, 1); buffer.writeUUID(alice.id); buffer.writeBoolean(false); buffer.writeMedium(alice.trailRgb)
             buffer.writeVarInt(1); buffer.writeVarInt(2)
             assertThrows(IllegalArgumentException::class.java) { TraceTileSnapshotPacket.decode(buffer) }
         } finally { buffer.release() }

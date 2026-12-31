@@ -7,6 +7,9 @@ import com.goodcontent.footprintsanddeathechoes.dto.TraceOwner
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
 import com.goodcontent.footprintsanddeathechoes.storage.ShardRead
+import com.goodcontent.footprintsanddeathechoes.storage.PlayerTrailColors
+import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
+import com.goodcontent.footprintsanddeathechoes.domain.CampaignSource
 import com.goodcontent.footprintsanddeathechoes.storage.TraceShardState
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import io.netty.buffer.Unpooled
@@ -108,12 +111,23 @@ internal class TraceServerStream(
     private var sendFailures = 0L
     private var metadataInvalidations = 0L
     private var currentTick = 0L
+    private var trailColors: PlayerTrailColors? = null
+    private var colorLoadFailed = false
 
     fun subscription(playerId: UUID): ServerTraceSubscription? = subscriptions[playerId]
     fun login(player: ServerPlayer) {
         unsubscribe(player.uuid)
         budget.forget(player.uuid)
         logins[player.uuid] = player.serverLevel().gameTime
+        if (trailColors == null && !colorLoadFailed) {
+            try {
+                trailColors = PlayerTrailColors.get(player.server)
+            } catch (error: TraceReadUnavailableException) {
+                colorLoadFailed = true
+                log.error("Cannot load player trail colors; leaving saved assignments untouched and using UUID hues until restart", error)
+            }
+        }
+        if (CampaignSource.of(player.uuid) == null) trailColors?.assign(player.uuid)
     }
     fun logout(player: ServerPlayer) {
         if (subscriptions[player.uuid]?.connection?.let { it !== player } == true) return
@@ -124,6 +138,7 @@ internal class TraceServerStream(
         subscriptions.keys.toList().forEach(::unsubscribe)
         logins.keys.forEach(budget::forget)
         pending.clear(); logins.clear()
+        trailColors = null; colorLoadFailed = false
     }
     private fun unsubscribe(id: UUID) {
         subscriptions.remove(id)?.let { sub ->
@@ -497,10 +512,11 @@ internal class TraceServerStream(
             val trace = next.second
             if (!trace.surviving) continue
             val owner = transfer.owners.getOrPut(trace.sourcePlayerInternal) {
+                if (CampaignSource.of(trace.sourcePlayerInternal) != null) return@getOrPut TraceOwner(trace.sourcePlayerInternal)
                 val name = (level.server.playerList.getPlayer(trace.sourcePlayerInternal)?.gameProfile?.name
                     ?: level.server.profileCache?.get(trace.sourcePlayerInternal)?.orElse(null)?.name)
                     ?.takeIf { it.matches(OWNER_NAME) }
-                TraceOwner(trace.sourcePlayerInternal, name)
+                TraceOwner(trace.sourcePlayerInternal, name, trailColors?.assign(trace.sourcePlayerInternal) ?: 0)
             }
             transfer.page.add(visibleTrace(trace).copy(owner = owner))
         }

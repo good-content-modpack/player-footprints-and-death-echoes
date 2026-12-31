@@ -21,7 +21,7 @@ object TraceSightOverlayRenderer {
 
     fun visibility(nowMillis: Long = Util.getMillis()): Float {
         val mc = Minecraft.getInstance()
-        val active = TracesClientState.overlayEnabled && mc.level != null && mc.player != null && mc.screen == null
+        val active = TracesClientState.overlayEnabled && mc.level != null && mc.player != null && (mc.screen == null || mc.screen is TraceLayerScreen)
         updateTarget(active, nowMillis)
         return animation.valueAt(nowMillis)
     }

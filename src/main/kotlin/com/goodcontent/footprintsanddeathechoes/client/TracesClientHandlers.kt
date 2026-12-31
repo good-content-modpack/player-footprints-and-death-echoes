@@ -42,6 +42,7 @@ object TracesClientHandlers {
     internal const val REVEAL_QUERY_INTERVAL_TICKS = 5
     internal const val HIDDEN_QUERY_INTERVAL_TICKS = 100
     private val queryCadence = TraceQueryCadence()
+    private val revealGesture = RevealGesture()
     private val scoutStatus by lazy {
         try {
             Class.forName("com.goodcontent.scoutyourspawn.client.ClientForgeEvents").getMethod("scouting")
@@ -67,15 +68,25 @@ object TracesClientHandlers {
     fun onMouseInput(event: InputEvent.MouseButton.Post) = drainBlockedInput()
 
     private fun drainBlockedInput() {
-        if (!inputContextAvailable(Minecraft.getInstance())) traceInput(false)
+        if (!inputContextAvailable(Minecraft.getInstance())) {
+            traceInput(false)
+            revealGesture.reset()
+        }
     }
 
     private fun traceInput(allowed: Boolean): TraceInputActions = consumeTraceInput(allowed,
         TracesClientConfig.revealToggle::consumeClick, TracesClientConfig.placeAnnotation::consumeClick)
 
     private fun applyTraceInput(mc: Minecraft) {
-        val actions = traceInput(inputContextAvailable(mc))
-        if (actions.toggle && !TracesClientState.scouting) {
+        val allowed = inputContextAvailable(mc) && mc.isWindowActive
+        val actions = traceInput(allowed)
+        val reveal = revealGesture.update(allowed && !TracesClientState.scouting, actions.toggle,
+            TracesClientConfig.revealToggle.isDown, net.minecraft.Util.getMillis())
+        if (reveal == RevealGesture.Action.LAYERS) {
+            mc.setScreen(TraceLayerScreen())
+            return
+        }
+        if (reveal == RevealGesture.Action.TOGGLE) {
             TracesClientState.toggleOverlay()
             queryCadence.reset()
             mc.player?.displayClientMessage(
@@ -94,7 +105,7 @@ object TracesClientHandlers {
                 val targetedAnnotation = AnnotationTargeting.pick(
                     mc.level ?: return,
                     mc.player ?: return,
-                    TracesClientState.visibleAnnotations(),
+                    if (TraceLayers.shown(TraceLayer.NOTES)) TracesClientState.visibleAnnotations() else emptyList(),
                 )
                 val target = targetedAnnotation?.let { net.minecraft.core.BlockPos(it.x, it.y, it.z) }
                     ?: blockHit?.blockPos
@@ -144,7 +155,8 @@ object TracesClientHandlers {
         }
         applyTraceInput(mc)
         TraceSightOverlayRenderer.updateTarget(
-            TracesClientState.overlayEnabled && mc.level != null && mc.player != null && mc.screen == null,
+            TracesClientState.overlayEnabled && mc.level != null && mc.player != null &&
+                (mc.screen == null || mc.screen is TraceLayerScreen),
         )
         TraceObservations.tick()
         val player = mc.player ?: return
@@ -179,6 +191,7 @@ object TracesClientHandlers {
         TracesClientState.clearTraceTiles()
         AnnotationDrafts.disconnect()
         TraceObservations.reset()
+        revealGesture.reset()
         queryCadence.reset()
     }
 

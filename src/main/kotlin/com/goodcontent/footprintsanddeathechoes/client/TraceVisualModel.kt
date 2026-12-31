@@ -39,14 +39,11 @@ object TraceVisualModel {
             val angle = if (trace.kind == TraceKind.ARRIVAL) baseAngle + (Math.PI / 4.0).toFloat() else baseAngle
             val alpha = 0.50f
             val radius = (0.11f + trace.strength * 0.07f).coerceIn(0.08f, 0.22f)
-            val color = if (sessionLoginGameTime > 0L) {
-                TraceRecencyPalette.color(
-                    trace.createdAt,
-                    sessionLoginGameTime,
-                    recencyWindowTicks,
-                )
+            val force = com.goodcontent.footprintsanddeathechoes.domain.CampaignSource.forceOf(trace.owner?.id)
+            val color = if (force != null) {
+                TraceRecencyPalette.campaign(trace.createdAt, sessionLoginGameTime, recencyWindowTicks, force)
             } else {
-                TraceRecencyPalette.LOGIN_RGB
+                trace.owner?.let(TraceRecencyPalette::player) ?: TraceRecencyPalette.UNATTRIBUTED_RGB
             }
             val footSide = if (trace.sequenceIndex and 1 == 0) -1f else 1f
             val lateralOffset = if (trace.kind == TraceKind.FOOTPRINT) footSide * STEP_LATERAL_OFFSET else 0f

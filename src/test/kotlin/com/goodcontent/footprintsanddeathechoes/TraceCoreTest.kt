@@ -121,13 +121,15 @@ class TraceCoreTest {
     }
 
     @Test
-    fun traceRecencyPaletteUsesLoginAsItsStableDivergencePoint() {
+    fun onlyCampaignColorsDivergeAroundLogin() {
         val login = 48_000L
-        assertEquals(TraceRecencyPalette.BEFORE_RGB, TraceRecencyPalette.color(0L, login))
-        assertEquals(TraceRecencyPalette.LOGIN_RGB, TraceRecencyPalette.color(login, login))
-        assertEquals(TraceRecencyPalette.AFTER_RGB, TraceRecencyPalette.color(login + 24_000L, login))
-        assertEquals(TraceRecencyPalette.BEFORE_RGB, TraceRecencyPalette.color(-1_000L, login))
-        assertEquals(TraceRecencyPalette.AFTER_RGB, TraceRecencyPalette.color(login + 100_000L, login))
+        val times = listOf(0L, login, login + 24_000L, -1_000L, login + 100_000L)
+        assertEquals(listOf(0xD71445, 0xFF2525, 0xFF631E, 0xD71445, 0xFF631E),
+            times.map { TraceRecencyPalette.campaign(it, login, 24_000L) })
+        val rows = times.mapIndexed { index, time ->
+            VisibleTraceDto("mark-$index", "trail", MovementClass.WALK, index, 64, 0, 1f, index).copy(createdAt = time)
+        }
+        assertEquals(List(times.size) { 0x35E7FF }, TraceVisualModel.marks(rows, 1f, 0f, rows.size, login).map { it.color })
     }
 
     @Test

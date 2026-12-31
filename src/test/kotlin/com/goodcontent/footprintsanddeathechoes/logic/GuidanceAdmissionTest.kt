@@ -14,6 +14,25 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class GuidanceAdmissionTest {
+    @Test fun campaignEvidenceCannotBuildGuidanceOrEarnRouteCredit() {
+        val actor = UUID(3, 1)
+        val note = TraceAnnotation(UUID(3, 2), "note", "", 0, BlockPos(8, 64, 0), BlockPos(8, 63, 0), GLOBAL_TEAM, 1, actor)
+        fun route(owner: UUID): GuidanceRouteWork {
+            val work = GuidanceRouteWork(Vec3(0.0, 64.0, 0.0))
+            for (i in 0..2) work.addTrace(FootTrace(UUID(0, i.toLong()), "minecraft:overworld", BlockPos(4 * i, 64, 0),
+                MovementClass.WALK, 1f, UUID(1, 3), i, 1, 0, true, owner))
+            work.addAnnotation(note)
+            work.step(1000)
+            return work
+        }
+        assertEquals(1, route(actor).result!!.routes.size)
+        for (source in com.goodcontent.footprintsanddeathechoes.domain.CampaignSource.entries) {
+            val work = route(source.id)
+            assertTrue(work.result!!.routes.isEmpty())
+            assertNull(work.routeDistance(note.id.toString()))
+        }
+    }
+
     @Test fun cadenceNeverDependsOnAnExactSharedAdmissionTick() {
         val cadence = GuidanceCadence()
         assertTrue(cadence.due(3)); cadence.serviced(3)

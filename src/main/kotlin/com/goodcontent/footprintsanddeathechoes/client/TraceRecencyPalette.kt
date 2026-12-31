@@ -1,20 +1,29 @@
 package com.goodcontent.footprintsanddeathechoes.client
 
+import com.goodcontent.footprintsanddeathechoes.dto.TraceOwner
+import com.goodcontent.footprintsanddeathechoes.domain.CampaignForce
+import net.minecraft.util.Mth
 import kotlin.math.roundToInt
 
-/** Session-stable diverging trace colors keyed to the viewer's latest login game time. */
+/** Only campaign marks use login-relative colors. */
 object TraceRecencyPalette {
-    const val DEFAULT_WINDOW_TICKS = 24_000L
-    const val BEFORE_RGB = 0x8B6CFF
-    const val LOGIN_RGB = 0x35E7FF
-    const val AFTER_RGB = 0xFFB347
+    const val UNATTRIBUTED_RGB = 0x35E7FF
 
-    fun color(createdAt: Long, loginGameTime: Long, windowTicks: Long = DEFAULT_WINDOW_TICKS): Int {
-        return gradient(createdAt, loginGameTime, windowTicks, BEFORE_RGB, LOGIN_RGB, AFTER_RGB)
+    internal fun player(owner: TraceOwner): Int {
+        if (owner.trailRgb != 0) return owner.trailRgb
+        // If saved colors are unreadable, use a stable non-red fallback without replacing them.
+        val id = owner.id
+        val seed = 31 * id.mostSignificantBits.hashCode() + id.leastSignificantBits.hashCode()
+        val fraction = (Mth.murmurHash3Mixer(seed) ushr 8) / 16777216f
+        return Mth.hsvToRgb((48f + 260f * fraction) / 360f, 0.74f, 1f)
     }
 
-    internal fun campaign(createdAt: Long, loginGameTime: Long, windowTicks: Long) =
-        gradient(createdAt, loginGameTime, windowTicks, 0xD71445, 0xFF2525, 0xFF631E)
+    internal fun campaign(createdAt: Long, loginGameTime: Long, windowTicks: Long,
+                          force: CampaignForce = CampaignForce.PILLAGERS) = when (force) {
+        CampaignForce.PILLAGERS -> gradient(createdAt, loginGameTime, windowTicks, 0xD71445, 0xFF2525, 0xFF631E)
+        CampaignForce.RATLANTEANS -> gradient(createdAt, loginGameTime, windowTicks, 0xC98612, force.color, 0xFFDE62)
+        CampaignForce.ENDERLINGS -> gradient(createdAt, loginGameTime, windowTicks, 0x883DDA, force.color, 0xE5AEFF)
+    }
 
     private fun gradient(createdAt: Long, loginGameTime: Long, windowTicks: Long, before: Int, login: Int, after: Int): Int {
         val window = windowTicks.coerceAtLeast(1L)

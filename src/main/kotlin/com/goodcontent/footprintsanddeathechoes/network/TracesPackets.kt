@@ -334,6 +334,7 @@ data class TraceTileSnapshotPacket(
             buf.writeUUID(owner.id)
             buf.writeBoolean(owner.name != null)
             owner.name?.let { buf.writeUtf(it, 16) }
+            buf.writeMedium(owner.trailRgb)
         }
         val references = owners.mapIndexed { index, owner -> owner.id to index + 1 }.toMap()
         buf.writeVarInt(traces.size)
@@ -354,7 +355,9 @@ data class TraceTileSnapshotPacket(
             val ownerCount = buf.readVarInt()
             require(ownerCount in 0..MAX_TRACE_TILE_PAGE_RECORDS) { "trace owner dictionary is too large" }
             val owners = List(ownerCount) {
-                com.goodcontent.footprintsanddeathechoes.dto.TraceOwner(buf.readUUID(), if (buf.readBoolean()) buf.readUtf(16) else null)
+                com.goodcontent.footprintsanddeathechoes.dto.TraceOwner(
+                    buf.readUUID(), if (buf.readBoolean()) buf.readUtf(16) else null, buf.readUnsignedMedium(),
+                )
             }
             require(owners.map { it.id }.distinct().size == owners.size) { "duplicate trace owner" }
             val count = buf.readVarInt()

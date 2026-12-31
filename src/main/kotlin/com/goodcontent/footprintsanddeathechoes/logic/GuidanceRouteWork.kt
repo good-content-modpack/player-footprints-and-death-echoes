@@ -46,8 +46,13 @@ internal class GuidanceRouteWork(private val player: Vec3) {
     var result: GuidanceBuildResult? = null
         private set
 
+    companion object {
+        fun eligible(trace: FootTrace) = trace.surviving &&
+            com.goodcontent.footprintsanddeathechoes.domain.CampaignSource.of(trace.sourcePlayerInternal) == null
+    }
+
     fun addTrace(trace: FootTrace) {
-        if (!trace.surviving) return
+        if (!eligible(trace)) return
         val seq = sequences.getOrPut(trace.sequenceId) { TreeMap() }
         val old = seq[trace.sequenceIndex]
         if (old == null || trace.id < old.id) seq[trace.sequenceIndex] = trace

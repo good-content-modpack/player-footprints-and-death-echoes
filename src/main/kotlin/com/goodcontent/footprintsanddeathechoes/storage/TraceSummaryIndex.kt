@@ -1,6 +1,7 @@
 package com.goodcontent.footprintsanddeathechoes.storage
 
 import com.goodcontent.footprintsanddeathechoes.domain.FootTrace
+import com.goodcontent.footprintsanddeathechoes.domain.CampaignSource
 import com.goodcontent.footprintsanddeathechoes.domain.TraceAnnotation
 import com.goodcontent.footprintsanddeathechoes.util.TraceShardId
 import java.util.UUID
@@ -17,7 +18,7 @@ internal class TraceSummaryIndex {
         val noteIds: MutableSet<UUID> = linkedSetOf(),
     ) {
         fun trace(trace: FootTrace, sign: Int) {
-            if (!trace.surviving) return
+            if (!trace.surviving || CampaignSource.of(trace.sourcePlayerInternal) != null) return
             survivingStrength += sign * trace.strength.toDouble()
             survivingCount += sign
             strengths.adjust(trace.strength, sign.toLong())
@@ -253,7 +254,7 @@ internal class TraceSummaryIndex {
     }
 
     private fun adjustGlobalTrace(trace: FootTrace, sign: Int) {
-        if (!trace.surviving) return
+        if (!trace.surviving || CampaignSource.of(trace.sourcePlayerInternal) != null) return
         totalStrength += sign * trace.strength.toDouble()
         totalCount += sign
         strengths.adjust(trace.strength, sign.toLong())

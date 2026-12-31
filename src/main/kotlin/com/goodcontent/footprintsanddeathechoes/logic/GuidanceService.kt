@@ -187,6 +187,7 @@ class GuidanceService(
                     visited++
                     source.traceOrdinal = next.first
                     val t = next.second
+                    if (!GuidanceRouteWork.eligible(t)) continue
                     val p = t.blockPos
                     if (p.x in source.min.x..source.max.x && p.y in source.min.y..source.max.y &&
                         p.z in source.min.z..source.max.z) {
