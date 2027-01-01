@@ -50,6 +50,17 @@ class VisualValidationCaptureTest {
         assertThrows(IllegalStateException.class, () -> VisualValidationCapture.assertOverlayTreatment(off, on));
     }
 
+    @Test void matchingDarkTerrainFailsEvenWithAVisibleLayerHint() {
+        var off = viewport(1280, 720, new Color(10, 10, 10));
+        var on = viewport(1280, 720, new Color(10, 10, 10));
+        var graphics = on.createGraphics();
+        graphics.setColor(Color.WHITE);
+        graphics.fillRect(20, 54, 140, 10);
+        graphics.dispose();
+        var error = assertThrows(IllegalStateException.class, () -> VisualValidationCapture.assertOverlayTreatment(off, on));
+        assertTrue(error.getMessage().contains("Underlit daylight fixture"));
+    }
+
     @Test void echoEvidenceRequiresFreshMatchingCacheThenRenderedVersionAndExactCount() {
         String first = "aFFFFFFF-0000-0000-0000-000000000001".toLowerCase(java.util.Locale.ROOT);
         String second = "bfffffff-0000-0000-0000-000000000011";

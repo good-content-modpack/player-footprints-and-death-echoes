@@ -159,6 +159,15 @@ class TraceServerRuntime(val server: MinecraftServer) {
         store.queryAnnotations(min, max) // verify every affected shard before touching the scene or actor
         visualPrior(store, visualConnected); visualPrior(store, visualDisconnected)
         buildVisualScene(level)
+        // Login seeded the platform in a previously empty section. Once the client has
+        // the blocks, resend the server's settled light, not a synthetic full-bright value.
+        val source = level.chunkSource
+        for (cx in -1..0) for (cz in -2..1) {
+            val chunk = source.getChunkNow(cx, cz) ?: continue
+            player.connection.send(net.minecraft.network.protocol.game.ClientboundLightUpdatePacket(
+                chunk.pos, source.lightEngine, null, null))
+        }
+        log.info("TRACES_VISUAL_SKYLIGHT center={}", level.getBrightness(net.minecraft.world.level.LightLayer.SKY, BlockPos(0, 101, 4)))
         val removed = store.removeFootTraces(min, max)
         stageVisualDeletion(store, visualConnected)
         stageVisualDeletion(store, visualDisconnected)
@@ -617,10 +626,6 @@ class TraceServerRuntime(val server: MinecraftServer) {
                 }
                 level.setBlockAndUpdate(BlockPos(x, 100, z), surface.defaultBlockState())
             }
-        }
-        // Keep the artificial suspended platform legible even on templates with dark sky lighting.
-        for (x in -8..8 step 4) for (z in -20..16 step 4) {
-            level.setBlockAndUpdate(BlockPos(x, 104, z), Blocks.LIGHT.defaultBlockState())
         }
         for (z in 2..11) {
             for (y in 101..103) {

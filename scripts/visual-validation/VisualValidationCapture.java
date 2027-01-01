@@ -93,8 +93,10 @@ public final class VisualValidationCapture {
 
     private static double treatmentRatio(BufferedImage disabled, BufferedImage enabled, Rectangle sample) {
         double reference = meanLuminance(disabled, sample);
-        if (!Double.isFinite(reference) || reference < 1.0)
-            throw new IllegalStateException("Black or unavailable reference luminance in " + sample);
+        // Two equally unlit platform captures also have a perfect treatment ratio.
+        // These three rectangles are on open ground at noon, before the walk.
+        if (!Double.isFinite(reference) || reference < 32.0)
+            throw new IllegalStateException("Underlit daylight fixture: luminance=" + reference + " in " + sample);
         double ratio = meanLuminance(enabled, sample) / reference;
         if (!Double.isFinite(ratio)) throw new IllegalStateException("Invalid treatment ratio in " + sample);
         return ratio;
