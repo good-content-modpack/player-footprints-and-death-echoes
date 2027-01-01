@@ -72,9 +72,20 @@ public final class VisualValidationCapture {
         double leftRatio = treatmentRatio(disabled, enabled, leftEdge);
         double rightRatio = treatmentRatio(disabled, enabled, rightEdge);
         double edgeRatio = (leftRatio + rightRatio) / 2.0;
-        if (centerRatio < 0.86 || centerRatio > 1.02 || edgeRatio < 0.40 || edgeRatio >= centerRatio - 0.08) {
+        // Sight fades the field, never the terrain. Before movement only the layer hint should appear here.
+        int hintPixels = 0;
+        for (int y = 46; y < 86; y++) for (int x = 12; x < 320; x++) {
+            // Require new neutral white glyphs; blue sky alone can saturate the blue channel.
+            int rgb = enabled.getRGB(x, y);
+            int light = Math.min((rgb >>> 16) & 255, Math.min((rgb >>> 8) & 255, rgb & 255));
+            int before = disabled.getRGB(x, y);
+            int previous = Math.min((before >>> 16) & 255, Math.min((before >>> 8) & 255, before & 255));
+            if (light >= 220 && light - previous > 48) hintPixels++;
+        }
+        if (hintPixels < 100 || centerRatio < 0.96 || centerRatio > 1.02 ||
+            Math.abs(leftRatio - 1) > 0.04 || Math.abs(rightRatio - 1) > 0.04) {
             throw new IllegalStateException(
-                "Trace Sight treatment is outside contrast bounds: centerRatio=" + centerRatio
+                "Trace Sight treatment is outside contrast bounds: hintPixels=" + hintPixels + ", centerRatio=" + centerRatio
                     + ", edgeRatio=" + edgeRatio + ", leftRatio=" + leftRatio + ", rightRatio=" + rightRatio
             );
         }
@@ -243,7 +254,8 @@ public final class VisualValidationCapture {
                 String log = Files.readString(clientLog);
                 int verified = log.lastIndexOf("TRACES_PLAYER_CAPTURE_VERIFIED");
                 if (verified >= 0 && log.substring(verified).contains("TRACES_MVP_ACCEPTED")
-                    && log.substring(verified).contains("notes=0")) return;
+                    && log.substring(verified).contains("notes=0")
+                    && Pattern.compile("TRACES_MVP_RENDER [^\\n]*fieldSurfaces=[1-9][0-9]*").matcher(log.substring(verified)).find()) return;
             }
             Thread.sleep(250);
         }
@@ -286,13 +298,13 @@ public final class VisualValidationCapture {
         tap(KeyEvent.VK_G);
         awaitPlayerCapture();
         Thread.sleep(1500);
-        BufferedImage overlayOn = capture("03-player-generated-precise-yaw.png");
+        BufferedImage overlayOn = capture("03-player-generated-fields.png");
         assertViewportPreserved(overlayOff, overlayOn);
         command("/footprintsanddeathechoes dev fixture");
         awaitClientPayload();
         command("/footprintsanddeathechoes dev connected");
         Thread.sleep(2500);
-        capture("04-guidance-connected.png");
+        capture("04-annotation-on-trail.png");
         keys.press(KeyEvent.VK_W);
         keys.press(KeyEvent.VK_D);
         Thread.sleep(650);
@@ -301,11 +313,11 @@ public final class VisualValidationCapture {
         keys.release(KeyEvent.VK_W);
         Thread.sleep(2500);
         Thread.sleep(1500);
-        capture("04b-guidance-followed-xp.png");
+        capture("04b-walked-trail.png");
         int beforeDisconnect = checkpoint();
         commandFast("/footprintsanddeathechoes dev disconnected");
         awaitFresh(beforeDisconnect, VisualValidationCapture::hasNoteEchoEvidence, "annotation echo playback");
-        capture("05-guidance-disconnected.png");
+        capture("05-annotation-off-trail.png");
         int beforeOcclusion = checkpoint();
         command("/footprintsanddeathechoes dev occlusion");
         awaitFresh(beforeOcclusion, VisualValidationCapture::hasOccluderEvidence, "client-visible occluder");

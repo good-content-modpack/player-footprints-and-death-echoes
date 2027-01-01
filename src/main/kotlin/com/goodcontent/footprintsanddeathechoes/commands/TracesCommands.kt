@@ -1,7 +1,6 @@
 package com.goodcontent.footprintsanddeathechoes.commands
 
 import com.goodcontent.footprintsanddeathechoes.TracesMod
-import com.goodcontent.footprintsanddeathechoes.logic.TraceQueryService
 import com.mojang.brigadier.arguments.StringArgumentType
 import com.mojang.brigadier.arguments.FloatArgumentType
 import net.minecraft.ChatFormatting
@@ -49,27 +48,10 @@ object TracesCommands {
                             }
                         )
                         .then(
-                            Commands.literal("probe").executes { ctx ->
-                                val source = ctx.source
-                                val player = source.player ?: return@executes 0
-                                val msg = com.goodcontent.footprintsanddeathechoes.item.trafficProbeReport {
-                                    TraceQueryService().trafficPotential(player.serverLevel(), player.blockPosition())
-                                }
-                                source.sendSystemMessage(Component.literal(msg).withStyle(ChatFormatting.GREEN))
-                                1
-                            }
-                        )
-                        .then(
                             Commands.literal("storage").executes { ctx ->
                                 val runtime = TracesMod.getRuntime(ctx.source.server)
                                 sourceStorageLine(ctx.source, runtime.storageCount())
                                 ctx.source.sendSystemMessage(Component.literal(runtime.storageOutageStatus()))
-                                1
-                            }
-                        )
-                        .then(
-                            Commands.literal("graph").executes { ctx ->
-                                ctx.source.sendSystemMessage(Component.literal("guidance graph active, no synthetic routes emitted"))
                                 1
                             }
                         )
@@ -221,7 +203,7 @@ object TracesCommands {
                                         return@executes 0
                                     }
                                     val player = ctx.source.player ?: return@executes 0
-                                    TracesMod.getRuntime(player.server).occludeVisualFixture(player.serverLevel())
+                                    TracesMod.getRuntime(player.server).occludeVisualFixture(player)
                                     ctx.source.sendSuccess({ Component.literal("visual occlusion fixture placed") }, false)
                                     1
                                 }

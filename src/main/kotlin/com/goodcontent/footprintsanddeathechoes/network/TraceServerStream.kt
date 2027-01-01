@@ -84,6 +84,8 @@ internal class TraceTileTransfer(
     val tile: TileCoordinate, val storageRevision: Long, val wireRevision: Long,
     val totalRecords: Int, val pageCount: Int, val startedTick: Long,
     val stateIdentity: java.lang.ref.WeakReference<TraceShardState>?,
+    val changes: List<FootTrace>? = null,
+    val base: Long? = null,
 ) {
     var pageIndex = 0
     var afterOrdinal = 0L
@@ -318,8 +320,7 @@ internal class TraceServerStream(
     private fun prepareMetadata(player: ServerPlayer, storage: TraceStorageManager,
                                 sub: ServerTraceSubscription): Boolean {
         val epoch = storage.annotationSelectionEpoch()
-        val targets = TracesMod.getRuntime(player.server).guidance(player.serverLevel()).query(player)
-            .routes.mapTo(HashSet()) { it.targetAnnotationId }
+        val targets = emptySet<String>()
         val config = TracesConfig.common
         val capacity = traceMetadataCapacity(sub.radius, config.maxPayloadAnnotations.get(),
             minOf(config.tracePinnedBytesPerPlayer.get(), config.tracePinnedBytesServer.get()).toLong())
@@ -473,7 +474,7 @@ internal class TraceServerStream(
                 is ShardRead.Present -> {
                     val current = read.value.tileRevision(tile.chunkX, tile.chunkZ)
                     if (active.stateIdentity?.get() !== read.value || current != active.storageRevision ||
-                        read.value.livingTraceTileCount(tile.chunkX, tile.chunkZ) != active.totalRecords) {
+                        (active.changes == null && read.value.livingTraceTileCount(tile.chunkX, tile.chunkZ) != active.totalRecords)) {
                         restart(sub, tile); continue
                     }
                     if (!fillPage(player, level, sub, active, read.value, id)) return
@@ -493,11 +494,15 @@ internal class TraceServerStream(
             sub.queued.addFirst(tile)
             return null
         }
-        val count = state?.livingTraceTileCount(tile.chunkX, tile.chunkZ) ?: 0
+        val previous = sub.sentStorageRevisions[tile]
+        val changes = if (state != null && previous != null && tile !in sub.unavailableNotified &&
+            sub.sentRevisions[tile] == sub.issuedRevisions[tile]) state.delta(
+                com.goodcontent.footprintsanddeathechoes.storage.TraceTileId(tile.chunkX, tile.chunkZ), previous) else null
+        val count = changes?.size ?: state?.livingTraceTileCount(tile.chunkX, tile.chunkZ) ?: 0
         val issued = issueTraceTileWireRevision(sub.issuedRevisions[tile], sub.sentStorageRevisions[tile], revision)
         sub.issuedRevisions[tile] = issued
         return TraceTileTransfer(tile, revision, issued, count, maxOf(1, (count + MAX_TRACE_TILE_PAGE_RECORDS - 1) / MAX_TRACE_TILE_PAGE_RECORDS),
-            currentTick, state?.let { java.lang.ref.WeakReference(it) })
+            currentTick, state?.let { java.lang.ref.WeakReference(it) }, changes, changes?.let { sub.sentRevisions[tile] })
             .also { sub.transfer = it }
     }
 
@@ -506,10 +511,12 @@ internal class TraceServerStream(
         val target = minOf(MAX_TRACE_TILE_PAGE_RECORDS, transfer.totalRecords - transfer.pageIndex * MAX_TRACE_TILE_PAGE_RECORDS)
         while (transfer.page.size < target) {
             if (!budget.inspectRecord(id)) return false
-            val next = state.nextTraceInTile(transfer.tile.chunkX, transfer.tile.chunkZ, transfer.afterOrdinal)
-            if (next == null) { restart(sub, transfer.tile); return true }
-            transfer.afterOrdinal = next.first
-            val trace = next.second
+            val trace = transfer.changes?.get(transfer.page.size) ?: run {
+                val next = state.nextTraceInTile(transfer.tile.chunkX, transfer.tile.chunkZ, transfer.afterOrdinal)
+                if (next == null) { restart(sub, transfer.tile); return true }
+                transfer.afterOrdinal = next.first
+                next.second
+            }
             if (!trace.surviving) continue
             val owner = transfer.owners.getOrPut(trace.sourcePlayerInternal) {
                 if (CampaignSource.of(trace.sourcePlayerInternal) != null) return@getOrPut TraceOwner(trace.sourcePlayerInternal)
@@ -525,7 +532,7 @@ internal class TraceServerStream(
 
     private fun sendPage(player: ServerPlayer, sub: ServerTraceSubscription, transfer: TraceTileTransfer, id: UUID): Boolean {
         val packet = TraceTileSnapshotPacket(sub.generation, sub.dimension, transfer.tile.chunkX, transfer.tile.chunkZ,
-            transfer.wireRevision, transfer.pageIndex, transfer.pageCount, transfer.page.toList())
+            transfer.wireRevision, transfer.pageIndex, transfer.pageCount, transfer.page.toList(), transfer.base)
         when (sendMeasured(player, packet, id)) {
             StreamSend.WAIT -> {
                 // Requeue a failed head rather than retaining the only cursor indefinitely.

@@ -15,7 +15,7 @@ class CampaignDecal(val feet: BlockPos, val color: Int, val quads: List<SurfaceQ
     companion object {
         const val ALPHA = 0.90f
 
-        internal fun fromArchive(trace: VisibleTraceDto, color: Int): CampaignDecal? {
+        internal fun fromArchive(trace: VisibleTraceDto, color: Int, snow: Double = 0.0): CampaignDecal? {
             val kind = when (CampaignSource.of(trace.owner?.id)) {
                 CampaignSource.ORIGIN -> CampaignMark.Kind.ORIGIN
                 CampaignSource.STEP -> CampaignMark.Kind.STEP
@@ -24,7 +24,7 @@ class CampaignDecal(val feet: BlockPos, val color: Int, val quads: List<SurfaceQ
             }
             val feet = BlockPos.containing(trace.x, trace.y, trace.z)
             val mark = CampaignMark(feet, Direction.fromYRot(trace.facingYaw.toDouble()), kind)
-            return decal(mark, color)
+            return decal(mark, color, snow)
         }
 
         internal fun build(route: CampaignApproach, login: Long, window: Long): List<CampaignDecal> {
@@ -32,8 +32,8 @@ class CampaignDecal(val feet: BlockPos, val color: Int, val quads: List<SurfaceQ
             return route.marks.map { decal(it, color) }
         }
 
-        private fun decal(mark: CampaignMark, color: Int): CampaignDecal {
-                val center = Vec3.atBottomCenterOf(mark.feet).add(0.0, 0.006, 0.0)
+        private fun decal(mark: CampaignMark, color: Int, snow: Double = 0.0): CampaignDecal {
+                val center = Vec3.atBottomCenterOf(mark.feet).add(0.0, snow + 0.006, 0.0)
                 val dx = mark.forward.stepX
                 val dz = mark.forward.stepZ
                 fun vertex(side: Double, along: Double, u: Float, v: Float) = SurfaceVertex(

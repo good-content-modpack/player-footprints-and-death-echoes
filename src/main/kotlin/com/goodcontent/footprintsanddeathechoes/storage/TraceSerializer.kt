@@ -63,7 +63,7 @@ object TraceSerializer {
             val snapshot = TraceArchive.readLatest(path)
             val live = snapshot.payload.size >= 6 &&
                 (ByteBuffer.wrap(snapshot.payload).getShort(4).toInt() and 0xffff) == LIVE_MAJOR
-            return parse(snapshot.payload, path, liveOnly = live).also { it.setArchiveRevision(snapshot.revision) }
+            return snapshot.restore(parse(snapshot.payload, path, liveOnly = live))
         }
         if (!TraceArchive.regularFileExists(path)) return recoverBackup(path) ?: TraceShardState()
         return try {

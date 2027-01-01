@@ -6,7 +6,7 @@ import net.minecraft.world.phys.Vec3
 internal class GuidanceCadence {
     private var next: Int? = null
     fun due(tick: Int): Boolean = next?.let { tick - it >= 0 } ?: true
-    fun serviced(tick: Int) { next = tick + GuidanceService.CADENCE_TICKS }
+    fun serviced(tick: Int) { next = tick + 20 }
 }
 
 internal class GuidanceMotion {

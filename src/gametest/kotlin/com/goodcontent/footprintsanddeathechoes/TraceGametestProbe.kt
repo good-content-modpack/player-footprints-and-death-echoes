@@ -7,6 +7,8 @@ import com.goodcontent.footprintsanddeathechoes.domain.MovementClass
 import com.goodcontent.footprintsanddeathechoes.domain.AnnotationComponents
 import com.goodcontent.footprintsanddeathechoes.domain.AnnotationEchoRecord
 import com.goodcontent.footprintsanddeathechoes.domain.TraceSupport
+import com.goodcontent.footprintsanddeathechoes.logic.TraceSupportResolver
+import com.goodcontent.footprintsanddeathechoes.logic.visibleSnow
 import com.goodcontent.footprintsanddeathechoes.echo.EchoClip
 import com.goodcontent.footprintsanddeathechoes.echo.EchoClipCodec
 import com.goodcontent.footprintsanddeathechoes.echo.EchoEncoding
@@ -165,78 +167,42 @@ object TraceGametestProbe {
 
     @GameTest(batch = "footprints_and_death_echoes", template = "trace_arena", timeoutTicks = 200)
     @JvmStatic
-    fun footTrafficProbeIsReadOnly(helper: GameTestHelper) {
+    fun trailFieldReadsAreStable(helper: GameTestHelper) {
         val level = helper.level
         val storage = TracesMod.getRuntime(level.server).storage(level)
-        // The runtime, not this probe, owns the level's shared storage manager.
-        probeTraffic(helper, storage, ArchivePoll(helper, storage) {})
-    }
-
-    private fun probeTraffic(helper: GameTestHelper, storage: TraceStorageManager, pacing: ArchivePoll) {
-        val level = helper.level
-        val query = com.goodcontent.footprintsanddeathechoes.logic.TraceQueryService()
-        // An isolated shard keeps local/regional totals exact; server total includes any other fixtures.
+        val pacing = ArchivePoll(helper, storage) {}
         val origin = BlockPos(100_096, 64, 100_096)
-        val baseline = try { query.trafficPotential(level, origin) }
-        catch (pending: TraceReadUnavailableException) {
-            pacing.nextTick("traffic baseline: ${pending.status}") { probeTraffic(helper, storage, pacing) }
-            return
-        }
-        if (!baseline.globalReady) {
-            // Archive-wide summaries advance on server ticks; a pending result is never zero.
-            pacing.nextTick("traffic baseline summary") { probeTraffic(helper, storage, pacing) }
-            return
-        }
-        helper.assertTrue(baseline.traceCount == 0 && baseline.regionalSurvivingStrength == 0f, "fixture shard must be empty")
         val positions = listOf(origin, origin.offset(100, 0, 0), origin.offset(512, 0, 0))
-        val traces = positions.mapIndexed { i, pos ->
-            FootTrace(UUID.randomUUID(), level.dimension().location().toString(), pos, MovementClass.WALK,
-                (i + 1).toFloat(), UUID.randomUUID(), 0, 1, 1, true, UUID.randomUUID(),
-                support = TraceSupport(pos.below(), ResourceLocation("minecraft", "stone")))
-        }
-        traces.forEach { helper.assertTrue(storage.addFootTrace(it), "fixture trace accepted") }
-        val before = positions.map { storage.traceTileSnapshot(it.x shr 4, it.z shr 4) }
-        fun verifyWhenReady(remaining: Int) {
-        val potential = try { query.trafficPotential(level, origin) }
-        catch (_: TraceReadUnavailableException) {
-            helper.assertTrue(remaining > 0, "probe local archive did not become ready")
-            pacing.nextTick("traffic local archive") { verifyWhenReady(remaining - 1) }
-            return
-        }
-        if (!potential.globalReady) {
-            helper.assertTrue(remaining > 0, "archive-wide probe summary did not become ready")
-            pacing.nextTick("traffic archive summary") { verifyWhenReady(remaining - 1) }
-            return
-        }
-        helper.assertTrue(potential.traceCount == 1 && potential.aliveCount == 1 && potential.sequenceCount == 1, "exact local counts")
-        helper.assertTrue(potential.localSurvivingStrength == 1f && potential.regionalSurvivingStrength == 3f, "local and regional strength")
-        helper.assertTrue(potential.serverSurvivingStrength == baseline.serverSurvivingStrength + 6f, "server strength includes remote shard")
-        helper.assertTrue(potential.serverShare == 1f / potential.serverSurvivingStrength && potential.regionalShare == 3f / potential.serverSurvivingStrength, "shares use server denominator")
-        val reports = mutableListOf<String>()
-        val player = object : ServerPlayer(level.server, level, GameProfile(UUID.randomUUID(), "probe-reader")) {
-            // This synthetic player has no network connection to receive cooldown synchronization.
-            override fun createItemCooldowns() = net.minecraft.world.item.ItemCooldowns()
-            override fun displayClientMessage(component: net.minecraft.network.chat.Component, actionBar: Boolean) {
-                helper.assertTrue(!actionBar, "probe report must arrive in wrapped private chat")
-                reports += component.string
+        fun ready() {
+            try { positions.forEach { storage.queryTraces(it, it) } }
+            catch (pending: TraceReadUnavailableException) {
+                pacing.nextTick("field baseline: ${pending.status}") { ready() }; return
             }
+            val owner = UUID.randomUUID()
+            val fields = positions.map { p ->
+                val id = com.goodcontent.footprintsanddeathechoes.domain.TrailField.id(owner, p.below())
+                FootTrace(id, level.dimension().location().toString(), p, MovementClass.WALK,
+                    1f, UUID(0,0), 0, 1, 0, true, owner, support = TraceSupport(p.below(), ResourceLocation("minecraft", "stone")))
+            }
+            fields.forEach { field -> repeat(100) { helper.assertTrue(storage.deposit(field), "field deposit accepted") } }
+            val before = positions.map { storage.traceTileSnapshot(it.x shr 4, it.z shr 4) }
+            before.forEach { helper.assertTrue(it.traces.single().strength == 1f, "one saturated contributor per surface") }
+            fields.forEach { field -> helper.assertTrue(storage.deposit(field.copy(createdAt=2)), "saturated write accepted") }
+            helper.assertTrue(positions.map { storage.traceTileSnapshot(it.x shr 4, it.z shr 4) } == before,
+                "queries and saturated traversal cannot mutate records or tile revisions")
+            helper.assertTrue(!net.minecraftforge.registries.ForgeRegistries.ITEMS.containsKey(
+                ResourceLocation("footprints_and_death_echoes", "foot_traffic_probe")), "obsolete probe must not be registered")
+            val second = UUID.randomUUID()
+            val row = fields.first().copy(id=com.goodcontent.footprintsanddeathechoes.domain.TrailField.id(second,origin.below()), sourcePlayerInternal=second)
+            helper.assertTrue(storage.deposit(row), "additional contributor accepted")
+            helper.assertTrue(storage.queryTraces(origin,origin).size == 2, "contributor caps are independent")
+            helper.assertTrue(storage.removeBySupport(origin.below()) == 2, "disturbance clears all contributors")
+            helper.assertTrue(storage.queryTraces(origin,origin).isEmpty(), "disturbed area empty")
+            helper.assertTrue(positions.drop(1).map { storage.traceTileSnapshot(it.x shr 4,it.z shr 4) } == before.drop(1),
+                "neighbouring and remote tiles must not be changed")
+            pass(helper, "trailFieldReadsAreStable")
         }
-        player.setPos(origin.x.toDouble(), origin.y.toDouble(), origin.z.toDouble())
-        val stack = net.minecraft.world.item.ItemStack(com.goodcontent.footprintsanddeathechoes.item.TracesItems.PROBE_ITEM.get())
-        stack.orCreateTag.putString("sentinel", "unchanged")
-        player.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, stack)
-        val savedStack = stack.copy()
-        val result = stack.item.use(level, player, net.minecraft.world.InteractionHand.MAIN_HAND)
-        helper.assertTrue(result.result.consumesAction() && result.`object` === stack, "probe returns the same held stack")
-        helper.assertTrue(net.minecraft.world.item.ItemStack.matches(stack, savedStack), "probe must not consume or alter its stack")
-        helper.assertTrue(reports.size == 1 && reports.single().contains("local=1.0, region=3.0, server=${potential.serverSurvivingStrength}"), "actual item reports query totals")
-        stack.item.use(level, player, net.minecraft.world.InteractionHand.MAIN_HAND)
-        helper.assertTrue(reports.size == 1, "actual item cooldown suppresses immediate repeat")
-        helper.assertTrue(query.trafficPotential(level, origin) == potential, "query and probe must not alter totals")
-        helper.assertTrue(positions.map { storage.traceTileSnapshot(it.x shr 4, it.z shr 4) } == before, "query and probe must not mutate shard records/revisions")
-        pass(helper, "footTrafficProbeIsReadOnly")
-        }
-        verifyWhenReady(120)
+        ready()
     }
 
     private fun validEchoClip(): ByteArray = EchoClipCodec.encodeQuantized(
@@ -381,6 +347,17 @@ object TraceGametestProbe {
                 try {
                     helper.assertTrue(storage.addFootTrace(removed) && storage.addFootTrace(survivor), "fixture accepted")
                     erosion.onChunkLoaded(firstPos.x shr 4, firstPos.z shr 4)
+                    for (layers in listOf(1, 2, 5, 8, 3, 0)) {
+                        val cover = if (layers == 0) Blocks.AIR.defaultBlockState() else Blocks.SNOW.defaultBlockState()
+                            .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, layers)
+                        level.setBlockAndUpdate(secondPos, cover)
+                        val feet = net.minecraft.world.phys.Vec3.atBottomCenterOf(secondPos)
+                            .add(0.0, (layers - 1).coerceAtLeast(0) / 8.0, 0.0)
+                        val ground = TraceSupportResolver.resolve(level, feet, 3)
+                        helper.assertTrue(ground?.support == survivor.support, "snow changed support at $layers layers")
+                        helper.assertTrue(visibleSnow(level, secondPos.below()) == layers / 8.0,
+                            "snow evidence must follow the visible surface at $layers layers")
+                    }
                     level.setBlockAndUpdate(firstPos.below(), Blocks.AIR.defaultBlockState())
                     erosion.tick(level, 1)
                     val remaining = storage.queryTraces(firstPos, secondPos)
@@ -763,9 +740,10 @@ object TraceGametestProbe {
 
             player.tickCount = 20
             player.setPos(origin.x + 20.0, origin.y.toDouble(), origin.z.toDouble())
-            TraceEpisodes.checkReturn(player, storage)
+            val runtime = com.goodcontent.footprintsanddeathechoes.TracesMod.getRuntime(level.server)
+            runtime.onPlayerTick(player)
 
-            storage.addFootTrace(FootTrace(
+            helper.assertTrue(storage.addFootTrace(FootTrace(
                 id = UUID.randomUUID(),
                 levelKey = level.dimension().location().toString(),
                 blockPos = origin,
@@ -773,52 +751,29 @@ object TraceGametestProbe {
                 strength = 1.0f,
                 sequenceId = UUID.randomUUID(),
                 sequenceIndex = 0,
-                createdAt = level.gameTime - 6000,
+                createdAt = (level.gameTime - 6000).coerceAtLeast(0L),
                 sequenceEpoch = 1,
                 surviving = true,
                 sourcePlayerInternal = player.uuid,
                 support = TraceSupport(origin.below(), ResourceLocation("minecraft", "stone")),
-            ))
+            )), "old own evidence must be present for the return regression")
             player.tickCount = 40
             player.setPos(origin.x.toDouble(), origin.y.toDouble(), origin.z.toDouble())
-            fun cleanupJourney() {
-                MinecraftForge.EVENT_BUS.unregister(recorder)
-                TraceEpisodes.forget(player)
-                storage.close()
-            }
-            val pacing = ArchivePoll(helper, storage, ::cleanupJourney)
-            fun checkWhenReadable(remaining: Int) {
-                var scheduled = false
-                try {
-                    // The first server-side return check can arrive while the new shard is loading.
-                    TraceEpisodes.checkReturn(player, storage)
-                    TraceEpisodes.checkReturn(player, storage)
-                    if (recorder.events.size == 1) {
-                        helper.assertTrue(remaining > 0, "return must publish after the archive becomes readable")
-                        pacing.nextTick("journey return") { checkWhenReadable(remaining - 1) }
-                        scheduled = true
-                        return
-                    }
-                    helper.assertTrue(recorder.events.size == 2, "return must publish once and close the journey")
-                    val committed = recorder.events[0]
-                    val returned = recorder.events[1]
-                    helper.assertTrue(committed.kind == TraceEpisodeEvent.Kind.COMMITTED, "first boundary must be COMMITTED")
-                    helper.assertTrue(returned.kind == TraceEpisodeEvent.Kind.RETURNED, "second boundary must be RETURNED")
-                    helper.assertTrue(committed.episodeId == returned.episodeId, "journey boundaries must share an episode ID")
-                    helper.assertTrue(committed.player === player && returned.player === player, "events must expose the authoritative player")
-                    helper.assertTrue(committed.originDimension == level.dimension() && committed.origin == origin,
-                        "event must retain the journey origin")
-                    pass(helper, "traceJourneyEventsAreCorrelatedAndPublishedOnce")
-                } finally {
-                    if (!scheduled) cleanupJourney()
-                }
-            }
-            checkWhenReadable(180)
-        } catch (failure: Throwable) {
+            runtime.onPlayerTick(player)
+            TraceEpisodes.forget(player)
+            TraceEpisodes.traceCommitted(player)
+            helper.assertTrue(recorder.events.size == 1, "revisiting or reloading must not emit a return or replay a commit")
+            val committed = recorder.events.single()
+            helper.assertTrue(committed.kind == TraceEpisodeEvent.Kind.COMMITTED, "only COMMITTED is published")
+            helper.assertTrue(committed.episodeId.startsWith("${player.uuid}:trace:"), "episode must identify its creator")
+            helper.assertTrue(committed.player === player, "event must expose the authoritative player")
+            helper.assertTrue(committed.originDimension == level.dimension() && committed.origin == origin,
+                "event must retain the journey origin")
+            pass(helper, "traceJourneyEventsAreCorrelatedAndPublishedOnce")
+        } finally {
             MinecraftForge.EVENT_BUS.unregister(recorder)
             TraceEpisodes.forget(player)
             storage.close()
-            throw failure
         }
         }
     }

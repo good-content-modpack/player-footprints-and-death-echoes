@@ -3,8 +3,6 @@ package com.goodcontent.footprintsanddeathechoes
 import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
 import com.goodcontent.footprintsanddeathechoes.events.TracesForgeEvents
 import com.goodcontent.footprintsanddeathechoes.commands.TracesCommands
-import com.goodcontent.footprintsanddeathechoes.item.TracesItems
-import com.goodcontent.footprintsanddeathechoes.logic.TraceQueryService
 import com.goodcontent.footprintsanddeathechoes.network.TracesNetwork
 import com.goodcontent.footprintsanddeathechoes.server.TraceServerRuntime
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
@@ -24,8 +22,6 @@ import java.util.WeakHashMap
 class TracesMod {
     init {
         com.goodcontent.footprintsanddeathechoes.diagnostics.RuntimeDiagnostics.initialize()
-        val modBus = FMLJavaModLoadingContext.get().modEventBus
-        TracesItems.REGISTRY.register(modBus)
         MinecraftForge.EVENT_BUS.register(TracesForgeEvents)
         MinecraftForge.EVENT_BUS.register(TracesCommands)
 
@@ -52,8 +48,6 @@ class TracesMod {
 
         fun storageFor(server: MinecraftServer, level: ServerLevel): TraceStorageManager =
             getRuntime(server).storage(level)
-
-        fun queryService(): TraceQueryService = TraceQueryService()
 
         @JvmStatic fun appendArenaDuel(level: ServerLevel, arenaId: String, trace: ByteArray): Int =
             ArenaDuelArchiveApi.append(level, arenaId, trace)

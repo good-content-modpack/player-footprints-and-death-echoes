@@ -17,8 +17,7 @@ import java.util.WeakHashMap
 /** Per-level server-thread capture. A proof supplies terrain IDs even for unloaded terrain.
  * The trace archive is independent of Minecraft chunk residency. */
 internal class CampaignCapture {
-    private data class Stride(var last: Vec3, var tick: Long, val sequence: UUID = UUID.randomUUID(),
-                              var index: Int = 0, var distance: Double = 0.0)
+    private data class Stride(var last: Vec3, var tick: Long, var distance: Double = 0.0)
     private val members = WeakHashMap<Mob, Stride>()
     private val pending = ArrayDeque<FootTrace>()
 
@@ -40,10 +39,10 @@ internal class CampaignCapture {
             val surface = TraceSupportResolver.resolve(level, sample, 3)
             if (surface == null || pending.size >= MAX_PENDING) { members.remove(mob); return }
             val p = surface.position
-            pending.addLast(FootTrace(UUID.randomUUID(), level.dimension().location().toString(), p.x, p.y, p.z,
-                mob.yRot.takeIf { it.isFinite() } ?: 0f, MovementClass.WALK, 1f, prior.sequence, prior.index++,
-                level.gameTime, level.gameTime, true,
-                CampaignSource.MEMBER.idFor(CampaignForce.parse(mob.persistentData.getString("IncursionForce"))),
+            val owner = CampaignSource.MEMBER.idFor(CampaignForce.parse(mob.persistentData.getString("IncursionForce")))
+            pending.addLast(FootTrace(TrailField.id(owner, surface.support.position), level.dimension().location().toString(), p.x, p.y, p.z,
+                mob.yRot.takeIf { it.isFinite() } ?: 0f, MovementClass.WALK, 1f, TrailField.unordered, 0,
+                level.gameTime, 0L, true, owner,
                 support = surface.support))
         }
     }
@@ -52,7 +51,7 @@ internal class CampaignCapture {
                  force: CampaignForce = CampaignForce.PILLAGERS) {
         if (path.size !in 2..(MAX_PENDING - pending.size) || supports.size != path.size ||
             CampaignTraces.packApproach(path) == null) return
-        val sequence = UUID.randomUUID()
+        val sequence = TrailField.unordered
         path.forEachIndexed { index, feet ->
             val i = minOf(index, path.lastIndex - 1)
             val delta = path[i + 1].subtract(path[i])
@@ -62,7 +61,7 @@ internal class CampaignCapture {
                 path.lastIndex -> CampaignSource.SPAWN
                 else -> CampaignSource.STEP
             }
-            pending.addLast(FootTrace(UUID.randomUUID(), dimension, feet.x + 0.5,
+            pending.addLast(FootTrace(TrailField.id(source.idFor(force), feet.below()), dimension, feet.x + 0.5,
                 feet.y + com.goodcontent.footprintsanddeathechoes.logic.CAPTURED_TRACE_OFFSET, feet.z + 0.5,
                 yaw, MovementClass.WALK, 1f, sequence, index, time, time, true, source.idFor(force),
                 support = TraceSupport(feet.below(), supports[index])))
@@ -73,7 +72,7 @@ internal class CampaignCapture {
     fun flush(storage: TraceStorageManager, now: Long) = drain(now) { trace ->
         val pos = trace.blockPos
         when (storage.maintenanceTile(pos.x shr 4, pos.z shr 4)) {
-            is ShardRead.Present, ShardRead.Absent -> storage.addFootTrace(trace)
+            is ShardRead.Present, ShardRead.Absent -> storage.deposit(trace)
             else -> false
         }
     }

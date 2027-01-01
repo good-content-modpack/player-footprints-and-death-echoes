@@ -210,8 +210,7 @@ internal object LiveShardReader {
             if (TraceArchive.regularFileExists(path)) ShardRead.Unsupported("Unversioned legacy shard $path") else ShardRead.Absent
         } else {
             val snapshot = TraceArchive.readLatest(path)
-            val state = TraceSerializer.decodeV4(snapshot.payload, path)
-            state.setArchiveRevision(snapshot.revision)
+            val state = snapshot.restore(TraceSerializer.decodeV4(snapshot.payload, path))
             ShardRead.Present(state)
         }
     } catch (error: TraceSerializer.UnsupportedShardVersionException) {
@@ -249,7 +248,7 @@ class TraceStorageManager(
     private val loaded = LinkedHashMap<TraceShardId, TraceShardState>(16, 0.75f, true)
     private val reads = linkedMapOf<TraceShardId, Future<ShardRead<TraceShardState>>>()
     private val discovered = TraceShardCatalog()
-    private val summaries = TraceSummaryIndex()
+    private val summaries = TraceSummaryIndex(includeLegacyMetrics = false)
     private var discovery: Future<Set<Pair<Int, Int>>>? = null
     private var discoveryIds: Iterator<Pair<Int, Int>>? = null
     private var lastDiscoverySliceTick = -1L
@@ -276,7 +275,7 @@ class TraceStorageManager(
 
     private data class PendingWrite(
         val revision: Long, val generation: Long, val size: Int,
-        val future: Future<Boolean>,
+        val future: Future<Boolean>, val patch: Boolean = false,
     )
     private data class PendingNote(
         val id: UUID, val shard: TraceShardId, val requestId: UUID,
@@ -468,19 +467,24 @@ class TraceStorageManager(
         // Leave room for the reserved note revision and a later merged snapshot, without wrapping the archive counter.
         return state?.takeIf { it.archiveRevision() < Long.MAX_VALUE - 2L }
     }
-    fun addFootTrace(trace: FootTrace): Boolean {
-        require(trace.levelKey == dimensionName)
+    fun addFootTrace(trace: FootTrace): Boolean = storeTrace(trace, false)
+    internal fun deposit(trace: FootTrace): Boolean = storeTrace(trace, true)
+
+    private fun storeTrace(incoming: FootTrace, field: Boolean): Boolean {
+        require(incoming.levelKey == dimensionName)
+        val id = idFor(incoming.blockPos)
+        val state = mayMutate(id)
+        val old = if (field) state?.traceById(incoming.id) else null
+        val trace = if (field) com.goodcontent.footprintsanddeathechoes.domain.TrailField.merge(old, incoming) else incoming
+        if (old === trace) return true
         if (!TraceSerializer.validFootTrace(trace)) {
             rejectedCaptures++
             omittedIncidental++
             return false
         }
-        val id = idFor(trace.blockPos)
-        val state = mayMutate(id)
-        // Estimate admission without encoding the shard for every capture.
-        // Five bytes of block/accounting overhead and a possible new 16-byte tile revision.
-        val addedBytes = traceStorageBytes(trace) + 5L + 16L
-        if (state == null || !state.canAdvanceTiles(1) || state.counts().first >= 500_000 ||
+        val addedBytes = if (old == null) traceStorageBytes(trace) + 21L else
+            (traceStorageBytes(trace) - traceStorageBytes(old)).coerceAtLeast(0L)
+        if (state == null || !state.canAdvanceTiles(1) || (old == null && state.counts().first >= 500_000) ||
             estimatedBytes(state) + addedBytes > 64L * 1024 * 1024 ||
             !io.reserveDirty(id, estimatedBytes(state) + addedBytes, config.saveQueueMax.get(), MAX_PENDING_BYTES)) {
             rejectedCaptures++
@@ -490,8 +494,8 @@ class TraceStorageManager(
             return false
         }
         val before = state.currentGeneration()
-        state.addFootTrace(trace)
-        summaries.traceChanged(id, before, state, null, trace)
+        if (old == null) state.addFootTrace(trace) else state.replaceField(old, trace)
+        summaries.traceChanged(id, before, state, old, trace)
         // Shrink conservative reservation only after the mutation is safely pinned.
         io.reserveDirty(id, estimatedBytes(state), config.saveQueueMax.get(), MAX_PENDING_BYTES)
         return true // memory accepted; crash can lose the unflushed footprint
@@ -682,6 +686,12 @@ class TraceStorageManager(
         if (state.dirty) io.reserveDirty(id, estimatedBytes(state), config.saveQueueMax.get(), MAX_PENDING_BYTES)
         else io.restoreDirty(id, prior)
         return state.seenRevision(player, annotation) >= revision
+    }
+
+    /** Disposable scenes can wait before submitting; ordinary editor writes still report BUSY. */
+    internal fun publicationPending(position: BlockPos): Boolean {
+        val id = idFor(position)
+        return id in writes || notes.values.any { it.shard == id }
     }
 
     /** Gate2 replaces sync command callers with this completion API. No sync ACK can claim durability. */
@@ -913,6 +923,18 @@ class TraceStorageManager(
         }
     }
     private fun flush(id: TraceShardId, state: TraceShardState, reserved: Int) {
+        // Reserve the conservative checkpoint cost (validation may need the previous head).
+        val delta = state.patch()
+        if (delta != null) {
+            val archivePath = path(id)
+            try {
+                val write = io.submit(Callable { TraceArchive.append(archivePath, delta) })
+                writes[id] = PendingWrite(delta.revision, delta.generation, reserved, write, patch = true)
+            } catch (error: Exception) {
+                io.release(reserved); paused = true; log.error("Trace patch failed: {}", id, error)
+            }
+            return
+        }
         val snapshot = try { state.persistenceSnapshot() } catch (error: Exception) {
             io.release(reserved); paused = true; log.error("Trace snapshot failed: {}", id, error); return
         }
@@ -939,8 +961,7 @@ class TraceStorageManager(
                 true -> {
                     discovered.published(id)
                     loaded[id]?.let { state ->
-                        if (snapshotCompletionClearsDirty(pending.generation, state.currentGeneration(), published = true))
-                            state.clearDirtyIfUnchanged(pending.generation)
+                        state.published(pending.revision, pending.generation, pending.patch)
                     }
                     if (loaded[id]?.dirty != true) io.releaseDirty(id)
                     failedWrites.remove(id)

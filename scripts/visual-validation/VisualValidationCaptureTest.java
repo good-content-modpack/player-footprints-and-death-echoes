@@ -33,6 +33,14 @@ class VisualValidationCaptureTest {
         graphics.setColor(new Color(145, 145, 145));
         graphics.fillRect(400, 170, 480, 260);
         graphics.dispose();
+        assertThrows(IllegalStateException.class, () -> VisualValidationCapture.assertOverlayTreatment(off, on));
+        graphics = on.createGraphics();
+        graphics.setColor(new Color(150, 150, 150));
+        graphics.fillRect(0, 0, 1280, 720);
+        assertThrows(IllegalStateException.class, () -> VisualValidationCapture.assertOverlayTreatment(off, on));
+        graphics.setColor(Color.WHITE);
+        graphics.fillRect(20, 54, 140, 10);
+        graphics.dispose();
         assertDoesNotThrow(() -> VisualValidationCapture.assertOverlayTreatment(off, on));
         assertThrows(IllegalStateException.class, () -> VisualValidationCapture.assertOverlayTreatment(viewport(600, 720, Color.WHITE), on));
         graphics = off.createGraphics();

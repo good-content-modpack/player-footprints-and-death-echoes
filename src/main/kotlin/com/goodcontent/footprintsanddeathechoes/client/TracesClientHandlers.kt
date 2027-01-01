@@ -158,8 +158,13 @@ object TracesClientHandlers {
             TracesClientState.overlayEnabled && mc.level != null && mc.player != null &&
                 (mc.screen == null || mc.screen is TraceLayerScreen),
         )
+        val start = if (TraceFixtureTiming.enabled) System.nanoTime() else 0L
         TraceObservations.tick()
         val player = mc.player ?: return
+        if (TraceFixtureTiming.enabled && mc.screen == null && TracesClientState.lastPayloadTraceCount > 0) {
+            val samples = if (TracesClientState.overlayEnabled) TraceFixtureTiming.visible else TraceFixtureTiming.hidden
+            samples.record(start, TracesClientState.lastPayloadTraceCount)
+        }
         TracesClientState.rearmViewedApproaches(player.position())
         if (!queryCadence.tick(queryIntervalTicks(TracesClientState.overlayEnabled))) return
         if (TracesConfig.client.visualDiagnostics.get()) {

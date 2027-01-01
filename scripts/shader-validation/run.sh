@@ -8,7 +8,7 @@ PACK_ROOT="$(cd -- "$PACK_INPUT" && pwd -P)" || {
   exit 1
 }
 DEPS="$ROOT/build/shader-compat/deps"
-SHADER_NAME="ComplementaryReimagined_r5.8.1.zip"
+SHADER_NAME="Mellow-v3.5.1.zip"
 SHADER_SOURCE="$PACK_ROOT/shaderpacks/$SHADER_NAME"
 
 mkdir -p "$DEPS"
@@ -47,7 +47,7 @@ ensure_artifact \
   exit 1
 }
 SHADER_SHA256="$(sha256sum "$SHADER_SOURCE" | awk '{print $1}')"
-[[ "$SHADER_SHA256" == "bc0eb8c1ac515f9f83e97fd2b0e05abcf95e49e200d1b04699e68d8c24ee22d7" ]] || {
+[[ "$SHADER_SHA256" == "ae0fcc4aafadda7959c00decf6ba4906dfa4d99c682bf482f4c1fa6de779582b" ]] || {
   echo "reference shader SHA-256 mismatch: $SHADER_SHA256" >&2
   exit 1
 }

@@ -14,7 +14,6 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import net.minecraftforge.client.event.RenderLevelStageEvent
 import kotlin.math.pow
-import kotlin.math.sqrt
 import kotlin.math.cos
 import kotlin.math.sin
 import com.goodcontent.footprintsanddeathechoes.client.death.DeathEchoRenderer
@@ -46,28 +45,13 @@ object TracesClientRenderer {
     private const val GUIDANCE_PULSE_HALF_WIDTH = 0.07f
     private const val GUIDANCE_PULSE_SPEED = 0.22f
 
-    private data class PointKey(val x: Long, val y: Long, val z: Long) : Comparable<PointKey> {
-        override fun compareTo(other: PointKey): Int = compareValuesBy(this, other, PointKey::x, PointKey::y, PointKey::z)
-    }
-    private data class SegmentKey(val first: PointKey, val second: PointKey)
-    private data class GuidanceSegment(
-        val from: SurfaceSample,
-        val to: SurfaceSample,
-        val startProgress: Float,
-        val endProgress: Float,
-    ) {
-        val bounds: AABB = guidanceSegmentBounds(from.position, to.position, GUIDANCE_RADIUS)
-    }
-    private data class GuidanceVertex(val position: Vec3, val rgb: Int, val alpha: Float)
     private var geometryLevel: net.minecraft.world.level.Level? = null
     private var geometryTerrainRevision = Long.MIN_VALUE
     private var geometryTick = Long.MIN_VALUE
     private val annotationQuads = linkedMapOf<Pair<String, Int>, SurfaceQuad?>()
-    private var cachedGuidanceRevision = Long.MIN_VALUE
-    private var cachedGuidancePosition: Vec3? = null
-    private var cachedGuidanceSegments = linkedMapOf<SegmentKey, GuidanceSegment>()
 
     internal fun releaseGeometry(level: net.minecraft.world.level.Level? = null) {
+        TideRenderer.release(level)
         if (level == null || visualBlockerLevel === level) visualBlockerLevel = null
         if (level != null && geometryLevel !== level) return
         geometryLevel = null
@@ -78,9 +62,6 @@ object TracesClientRenderer {
 
     private fun resetGeometryScratch() {
         annotationQuads.clear()
-        cachedGuidanceRevision = Long.MIN_VALUE
-        cachedGuidancePosition = null
-        cachedGuidanceSegments.clear()
     }
 
     private fun checkGeometryLevel(level: net.minecraft.world.level.Level) {
@@ -103,18 +84,6 @@ object TracesClientRenderer {
         if (annotationQuads.size >= MAX_LABELS) annotationQuads.remove(annotationQuads.keys.first())
         annotationQuads[key] = quad
         return quad
-    }
-
-    private fun guidanceSegments(level: net.minecraft.world.level.Level,
-                                 routes: List<com.goodcontent.footprintsanddeathechoes.dto.GuidanceRouteDto>,
-                                 position: Vec3): LinkedHashMap<SegmentKey, GuidanceSegment> {
-        checkGeometryLevel(level)
-        if (cachedGuidanceRevision != TracesClientState.guidancePayloadRevision || cachedGuidancePosition != position) {
-            cachedGuidanceSegments = buildGuidanceSegments(level, routes, position)
-            cachedGuidanceRevision = TracesClientState.guidancePayloadRevision
-            cachedGuidancePosition = position
-        }
-        return cachedGuidanceSegments
     }
 
     internal fun renderStage(): RenderLevelStageEvent.Stage = RenderLevelStageEvent.Stage.AFTER_PARTICLES
@@ -142,8 +111,11 @@ object TracesClientRenderer {
             TracesClientState.playingAnnotationEchoes(player.position(), nowMillis, traceSightVisible = false)
             return
         }
+        val start = if (TraceFixtureTiming.enabled) System.nanoTime() else 0L
+        val fieldCount = TideRenderer.draw(level, player.uuid, event, distance, traceVisibility)
+        if (TraceFixtureTiming.enabled && fieldCount > 0) TraceFixtureTiming.draw.record(start, fieldCount)
         val footprintData = FootprintRenderCache.renderData(
-            level, TracesClientState::visibleTraces, TracesClientState.footprintPayloadRevision,
+            level, { TracesClientState.visibleTraces().filterNot { it.isPlayerField() } }, TracesClientState.footprintPayloadRevision,
             TracesClientState::tracesForCell,
         )
         val labelDistance = TracesConfig.client.annotationLabelDistance.get().toDouble()
@@ -154,21 +126,20 @@ object TracesClientRenderer {
                 visible(BlockPos(item.x, item.y, item.z), camera, event, distance) },
             { item -> player.distanceToSqr(item.x + 0.5, item.y + 0.5, item.z + 0.5) },
             { item -> annotationQuad(level, item) })
-        val guidance = TracesClientState.visibleGuidance()
         val deaths = TraceLayers.shown(TraceLayer.DEATHS)
         val bloodPools = if (deaths) TracesClientState.visibleBloodPools() else emptyList()
         val deathEchoes = if (deaths) TracesClientState.visibleDeathEchoes() else emptyList()
         val noteEchoes = TracesClientState.playingAnnotationEchoes(player.position(), nowMillis, traceSightVisible = notes)
         val campaign = if (TraceLayers.shown(TraceLayer.PILLAGERS))
             TracesClientState.campaignDecals(level.dimension().location().toString()) else emptyList()
-        if (campaign.isEmpty() && footprintData.cells.isEmpty() && annotations.isEmpty() && guidance.isEmpty() && bloodPools.isEmpty() && deathEchoes.isEmpty() && noteEchoes.isEmpty()) return
+        if (fieldCount == 0 && campaign.isEmpty() && footprintData.cells.isEmpty() && annotations.isEmpty() && bloodPools.isEmpty() && deathEchoes.isEmpty() && noteEchoes.isEmpty()) return
 
         val pose = event.poseStack
         pose.pushPose()
         try {
             val buffer = mc.renderBuffers().bufferSource()
-            var drawable = 0
-            var submitted = 0
+            var drawable = fieldCount
+            var submitted = fieldCount
             bloodPools.forEach { pool ->
                 val center = Vec3(pool.x, pool.y, pool.z)
                 if (camera.position.distanceToSqr(center) > distance * distance ||
@@ -181,15 +152,7 @@ object TracesClientRenderer {
                 submitted++
             }
             buffer.endBatch(TracesRenderTypes.bloodPools)
-            val guidanceSegments = if (TraceLayers.shown(TraceLayer.GUIDANCE))
-                guidanceSegments(level, guidance, player.position()) else emptyMap()
-            val guidanceConsumer = buffer.getBuffer(TracesRenderTypes.guidance)
             val animationSeconds = renderSeconds(level.gameTime, event.partialTick)
-            val guidanceSeconds = guidanceAnimationTime(animationSeconds, TracesConfig.client.guidancePulseSpeed.get())
-            guidanceSegments.values.forEach { segment ->
-                if (visibleGuidanceSegment(segment.bounds, cameraPosition, distance, event.frustum::isVisible))
-                    emitGuidanceSegment(guidanceConsumer, pose.last().pose(), segment, cameraPosition, guidanceSeconds, traceVisibility)
-            }
             val sharedApproach = mutableListOf<CampaignDecal>()
             footprintData.cells.forEach cellLoop@{ cell ->
                 val cellDistance = distance + FootprintRenderCache.CELL_SIZE_BLOCKS
@@ -254,7 +217,6 @@ object TracesClientRenderer {
                 }
                 submitted++
             }
-            buffer.endBatch(TracesRenderTypes.guidance)
             com.goodcontent.footprintsanddeathechoes.domain.AnnotationComponents.icons.forEach { buffer.endBatch(TracesRenderTypes.note(it)) }
             deathEchoes.forEach { echo ->
                 val center = Vec3(echo.dto.x, echo.dto.y, echo.dto.z)
@@ -307,9 +269,9 @@ object TracesClientRenderer {
             }
             if (TracesConfig.client.visualDiagnostics.get()) {
                 TracesClientLog.LOGGER.info(
-                    "TRACES_MVP_RENDER accepted={} drawable={} submitted={} footprints={} notes={} noteEchoes={} guidanceSegments={}",
+                    "TRACES_MVP_RENDER accepted={} drawable={} submitted={} footprints={} notes={} noteEchoes={} fieldSurfaces={}",
                     TracesClientState.lastPayloadTraceCount + TracesClientState.lastPayloadAnnotationCount,
-                    drawable, submitted, footprintData.sourceCount, annotations.size, noteEchoes.size, guidanceSegments.size,
+                    drawable, submitted, footprintData.sourceCount + fieldCount, annotations.size, noteEchoes.size, fieldCount,
                 )
             }
         } finally {
@@ -403,119 +365,6 @@ object TracesClientRenderer {
                 foreground, outline, pose.last().pose(), buffer, 0x00F000F0)
         }
         return true
-    }
-
-    private fun buildGuidanceSegments(
-        level: net.minecraft.world.level.Level,
-        routes: List<com.goodcontent.footprintsanddeathechoes.dto.GuidanceRouteDto>,
-        playerPosition: Vec3,
-    ): LinkedHashMap<SegmentKey, GuidanceSegment> {
-        val segments = LinkedHashMap<SegmentKey, GuidanceSegment>()
-        routes.forEach { route ->
-            val remainingPath = GuidancePathModel.remainingPath(route.path, playerPosition)
-            val lengths = remainingPath.zipWithNext().map { (from, to) ->
-                val dx = to.x - from.x
-                val dy = to.y - from.y
-                val dz = to.z - from.z
-                sqrt(dx * dx + dy * dy + dz * dz)
-            }
-            val totalLength = lengths.sum().coerceAtLeast(1.0e-6)
-            var traveled = 0.0
-            remainingPath.zipWithNext().forEachIndexed { index, (fromPos, toPos) ->
-                val startProgress = (traveled / totalLength).toFloat()
-                traveled += lengths[index]
-                val endProgress = (traveled / totalLength).toFloat()
-                if (fromPos == toPos) return@forEachIndexed
-                val first = PointKey(fromPos.x.toBits(), fromPos.y.toBits(), fromPos.z.toBits())
-                val second = PointKey(toPos.x.toBits(), toPos.y.toBits(), toPos.z.toBits())
-                val key = if (first <= second) SegmentKey(first, second) else SegmentKey(second, first)
-                if (key in segments) return@forEachIndexed
-                val from = SurfaceAnchorResolver.sample(level, fromPos.x, fromPos.y, fromPos.z)
-                    ?: return@forEachIndexed
-                val to = SurfaceAnchorResolver.sample(level, toPos.x, toPos.y, toPos.z)
-                    ?: return@forEachIndexed
-                segments[key] = GuidanceSegment(
-                    from = from.copy(position = from.position.add(0.0, GUIDANCE_ELEVATION, 0.0)),
-                    to = to.copy(position = to.position.add(0.0, GUIDANCE_ELEVATION, 0.0)),
-                    startProgress = startProgress,
-                    endProgress = endProgress,
-                )
-            }
-        }
-        return segments
-    }
-
-    private fun emitGuidanceSegment(
-        consumer: com.mojang.blaze3d.vertex.VertexConsumer,
-        matrix: org.joml.Matrix4f,
-        segment: GuidanceSegment,
-        camera: Vec3,
-        animationSeconds: Double,
-        alphaScale: Float,
-    ) {
-        val from = renderRelative(segment.from.position, camera)
-        val to = renderRelative(segment.to.position, camera)
-        val direction = to.subtract(from)
-        if (!direction.lengthSqr().isFinite() || direction.lengthSqr() < 1.0e-8) return
-        val forward = direction.normalize()
-        val rightSeed = forward.cross(Vec3(0.0, 1.0, 0.0))
-        val right = if (rightSeed.lengthSqr() > 1.0e-8) rightSeed.normalize() else Vec3(1.0, 0.0, 0.0)
-        val up = right.cross(forward).normalize()
-        val fromColor = guidanceColor(segment.startProgress, animationSeconds)
-        val toColor = guidanceColor(segment.endProgress, animationSeconds)
-        val fromAlpha = TraceSightOverlayModel.scaledAlpha(guidanceAlpha(segment.startProgress, animationSeconds), alphaScale)
-        val toAlpha = TraceSightOverlayModel.scaledAlpha(guidanceAlpha(segment.endProgress, animationSeconds), alphaScale)
-        val ring = (0..GUIDANCE_CYLINDER_SIDES).map { side ->
-            val angle = Math.PI * 2.0 * side / GUIDANCE_CYLINDER_SIDES
-            right.scale(kotlin.math.cos(angle) * GUIDANCE_RADIUS)
-                .add(up.scale(kotlin.math.sin(angle) * GUIDANCE_RADIUS))
-        }
-        for (side in 0 until GUIDANCE_CYLINDER_SIDES) {
-            val normalA = ring[side].normalize()
-            val normalB = ring[side + 1].normalize()
-            emitGuidanceFace(
-                consumer,
-                matrix,
-                listOf(
-                    GuidanceVertex(from.add(ring[side]), fromColor, fromAlpha),
-                    GuidanceVertex(from.add(ring[side + 1]), fromColor, fromAlpha),
-                    GuidanceVertex(to.add(ring[side + 1]), toColor, toAlpha),
-                    GuidanceVertex(to.add(ring[side]), toColor, toAlpha),
-                ),
-                normalA.add(normalB).normalize(),
-            )
-        }
-    }
-
-    private fun emitGuidanceFace(
-        consumer: com.mojang.blaze3d.vertex.VertexConsumer,
-        matrix: org.joml.Matrix4f,
-        vertices: List<GuidanceVertex>,
-        normal: Vec3,
-    ) {
-        val uv = listOf(0f to 1f, 1f to 1f, 1f to 0f, 0f to 0f)
-        vertices.zip(uv).forEach { (vertex, texture) ->
-            val (position, rgb, alpha) = vertex
-            consumer.vertex(matrix, position.x.toFloat(), position.y.toFloat(), position.z.toFloat())
-                .color((rgb shr 16) and 255, (rgb shr 8) and 255, rgb and 255, (alpha * 255).toInt())
-                .uv(texture.first, texture.second)
-                .overlayCoords(OverlayTexture.NO_OVERLAY)
-                .uv2(FULL_BRIGHT)
-                .normal(normal.x.toFloat(), normal.y.toFloat(), normal.z.toFloat())
-                .endVertex()
-        }
-    }
-
-    internal fun guidanceColor(progress: Float, animationSeconds: Double): Int {
-        val amount = progress.coerceIn(0f, 1f)
-        val glow = guidancePulse(amount, animationSeconds) * 0.32f
-        fun channel(shift: Int): Int {
-            val cool = (GUIDANCE_COOL_RGB shr shift) and 255
-            val warm = (GUIDANCE_WARM_RGB shr shift) and 255
-            val base = cool + (warm - cool) * amount
-            return (base + (255f - base) * glow).toInt().coerceIn(0, 255)
-        }
-        return (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
     }
 
     internal fun guidanceAlpha(progress: Float, animationSeconds: Double): Float =

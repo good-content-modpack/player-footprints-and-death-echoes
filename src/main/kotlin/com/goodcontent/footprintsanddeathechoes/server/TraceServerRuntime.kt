@@ -4,7 +4,8 @@ import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
 import com.goodcontent.footprintsanddeathechoes.logic.AnnotationService
 import com.goodcontent.footprintsanddeathechoes.logic.CaptureService
 import com.goodcontent.footprintsanddeathechoes.logic.ErosionService
-import com.goodcontent.footprintsanddeathechoes.logic.GuidanceService
+import com.goodcontent.footprintsanddeathechoes.domain.AnnotationComponents
+import com.goodcontent.footprintsanddeathechoes.domain.TrailField
 import com.goodcontent.footprintsanddeathechoes.domain.validWorldPoint
 import com.goodcontent.footprintsanddeathechoes.storage.NoteMutationResult
 import com.goodcontent.footprintsanddeathechoes.storage.ShardRead
@@ -53,7 +54,6 @@ class TraceServerRuntime(val server: MinecraftServer) {
     internal fun campaign(level: ServerLevel) = campaigns.getOrPut(levelKey(level)) { CampaignCapture() }
     private val annotationServices = ConcurrentHashMap<String, AnnotationService>()
     private val erosionServices = ConcurrentHashMap<String, ErosionService>()
-    private val guidanceServices = ConcurrentHashMap<String, GuidanceService>()
     private val tickCounter = AtomicInteger()
     private val capturedCounter = java.util.concurrent.atomic.AtomicLong()
     private val pendingDeathCaptures = ConcurrentHashMap<UUID, PendingDeathCapture>()
@@ -61,6 +61,8 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private val lastPlayerLocations = ConcurrentHashMap<UUID, PlayerLocation>()
     private val visualSeed = VisualFixtureAdmission<ServerPlayer>(200)
     private var visualTransitionBusy = false
+    private data class SceneRequest(val player: ServerPlayer, val level: ServerLevel, val keep: UUID, val remove: UUID, val deadline: Int)
+    private var waitingScene: SceneRequest? = null
     private val visualAuthor = UUID.nameUUIDFromBytes("traces-visual-author-v11".toByteArray())
     private val visualConnected = UUID.nameUUIDFromBytes("traces-visual-connected-v10".toByteArray())
     private val visualDisconnected = UUID.nameUUIDFromBytes("traces-visual-disconnected-v10".toByteArray())
@@ -86,9 +88,6 @@ class TraceServerRuntime(val server: MinecraftServer) {
     fun erosion(level: ServerLevel): ErosionService =
         erosionServices.getOrPut(levelKey(level)) { ErosionService(storage(level), config) }
 
-    fun guidance(level: ServerLevel): GuidanceService =
-        guidanceServices.getOrPut(levelKey(level)) { GuidanceService(storage(level)) }
-
     fun onServerTick() {
         val tick = tickCounter.incrementAndGet()
         // Completion delivery is independent of slower persistence/recovery scheduling.
@@ -106,12 +105,15 @@ class TraceServerRuntime(val server: MinecraftServer) {
             val level = levels[(index + start) % levels.size]
             erosionVisits -= erosion(level).tick(level, tick, erosionVisits)
         }
-        // One global visit allowance across dimensions and players; rotate the first level.
-        var guidanceVisits = GuidanceService.MAX_VISITS_PER_SERVER_TICK
-        for (index in levels.indices) {
-            val level = levels[(index + start) % levels.size]
-            guidanceVisits -= guidance(level).tick(level, level.players(), tick, guidanceVisits)
-            if (guidanceVisits <= 0) break
+        waitingScene?.let { request ->
+            val active = request.player.serverLevel() === request.level && ownsVisualPlayer(request.player)
+            if (!active || tick - request.deadline >= 0) {
+                waitingScene = null
+                log.error("TRACES_VISUAL_TRANSITION_FAILED expired or detached before admission")
+            } else if (sceneIdle(storage(request.level))) {
+                waitingScene = null
+                transitionVisualFixture(request.level, request.player, request.keep, request.remove)
+            }
         }
         visualSeed.poll(tick, ::ownsVisualPlayer, ::visualSeedReady,
             { log.error("TRACES_VISUAL_SEED_FAILED archive unavailable before bounded deadline") }, { player ->
@@ -141,11 +143,9 @@ class TraceServerRuntime(val server: MinecraftServer) {
     }
 
     fun onPlayerTick(player: ServerPlayer) {
-        guidance(player.serverLevel()).recordMotion(player)
         val emitted=capture(player.serverLevel()).onPlayerTick(player)
         capturedCounter.addAndGet(emitted.toLong())
         if(emitted>0)TraceEpisodes.traceCommitted(player)
-        TraceEpisodes.checkReturn(player,storage(player.serverLevel()))
         remember(player)
     }
 
@@ -164,8 +164,12 @@ class TraceServerRuntime(val server: MinecraftServer) {
         stageVisualDeletion(store, visualDisconnected)
         capture(level).onDimensionTeleport(player)
         capturedCounter.set(0)
-        player.teleportTo(level, 0.5, 101.0, 4.5, 0.0f, 25.0f)
-        log.info("TRACES_PLAYER_CAPTURE_PREPARED removed={} start=0.5,101,4.5 yaw=0 pitch=25", removed)
+        player.setGameMode(net.minecraft.world.level.GameType.CREATIVE)
+        player.abilities.flying = false
+        player.onUpdateAbilities()
+        // Keep moving shader clouds outside all three fixed contrast samples.
+        player.teleportTo(level, 0.5, 101.0, 4.5, 0.0f, 36.0f)
+        log.info("TRACES_PLAYER_CAPTURE_PREPARED removed={} start=0.5,101,4.5 yaw=0 pitch=36", removed)
     }
 
     fun setPlayerCaptureYaw(level: ServerLevel, player: ServerPlayer, yaw: Float) {
@@ -178,37 +182,19 @@ class TraceServerRuntime(val server: MinecraftServer) {
         val traces = storage(level).queryTraces(
             BlockPos(-20, level.minBuildHeight, -24), BlockPos(20, level.maxBuildHeight - 1, 24),
         ).filter { it.sourcePlayerInternal == player.uuid }
-        val sequence = traces.groupBy { it.sequenceId }.values.maxByOrNull { it.size }
-            ?.sortedBy { it.sequenceIndex }.orEmpty()
-        fixtureCheck(sequence.size >= 6) { "Player capture produced only ${sequence.size} footprints; record a longer sample" }
-        val pairs = sequence.zipWithNext()
-        val spacings = pairs.map { (a, b) -> kotlin.math.hypot(b.x - a.x, b.z - a.z) }
-        val backwardPairs = pairs.count { (a, b) ->
-            val yaw = Math.toRadians(b.facingYaw.toDouble())
-            val facingX = -kotlin.math.sin(yaw)
-            val facingZ = kotlin.math.cos(yaw)
-            (b.x - a.x) * facingX + (b.z - a.z) * facingZ < -0.05
-        }
-        val diagonalPairs = pairs.count { (a, b) ->
-            kotlin.math.abs(b.x - a.x) > 0.05 && kotlin.math.abs(b.z - a.z) > 0.05
-        }
-        val distinctYaws = sequence.map { kotlin.math.round(it.facingYaw * 10f) / 10f }.distinct()
-        val nonOrthogonalYaws = distinctYaws.filter { yaw ->
-            val remainder = kotlin.math.abs(yaw % 90f)
-            remainder > 1f && kotlin.math.abs(remainder - 90f) > 1f
-        }
-        log.info(
-            "TRACES_PLAYER_CAPTURE_MEASURED captured={} sequence={} backwardPairs={} diagonalPairs={} yaws={} nonOrthogonalYaws={} minSpacing={} maxSpacing={}",
-            capturedCounter.get(), sequence.size, backwardPairs, diagonalPairs, distinctYaws, nonOrthogonalYaws, spacings.min(), spacings.max(),
-        )
-        fixtureCheck(backwardPairs > 0) { "player capture has no backward movement" }
-        fixtureCheck(diagonalPairs > 0) { "player capture has no diagonal movement" }
-        fixtureCheck(distinctYaws.size >= 4 && nonOrthogonalYaws.size >= 3) { "player capture did not preserve precise yaw: $distinctYaws" }
-        fixtureCheck(spacings.all { it in 0.60..0.752 }) { "player capture spacing drifted: $spacings" }
-        log.info(
-            "TRACES_PLAYER_CAPTURE_VERIFIED captured={} sequence={} backwardPairs={} diagonalPairs={} yaws={} nonOrthogonalYaws={} minSpacing={} maxSpacing={}",
-            capturedCounter.get(), sequence.size, backwardPairs, diagonalPairs, distinctYaws, nonOrthogonalYaws, spacings.min(), spacings.max(),
-        )
+        val fields = traces.filter { it.kind == TraceKind.FOOTPRINT }
+        val supports = fields.map { requireNotNull(it.support).position }.toSet()
+        fixtureCheck(supports.size >= 6 && supports.size == fields.size) { "Expected one contributor per visited surface: ${fields.size} rows on ${supports.size} supports" }
+        fixtureCheck(fields.all { it.id == TrailField.id(player.uuid, it.support!!.position) && it.sequenceId == TrailField.unordered &&
+            it.sequenceIndex == 0 && it.strength > 0 && it.strength <= 1 && it.facingYaw == 0f }) { "Player field contains invalid strength or ordered shoe data" }
+        fixtureCheck(supports.any { it.z < 4 } && supports.any { it.x != 0 }) { "Expected backward and lateral travel" }
+        val reached = mutableSetOf(supports.first())
+        do {
+            val before = reached.size
+            supports.filterTo(reached) { it.north() in reached || it.south() in reached || it.west() in reached || it.east() in reached }
+        } while (reached.size > before)
+        fixtureCheck(reached.size == supports.size) { "Unexplained gap in grounded field: $supports" }
+        log.info("TRACES_PLAYER_CAPTURE_VERIFIED captured={} fields={} uniqueSupports={}",capturedCounter.get(),fields.size,supports.size)
     }
 
     fun onChunkLoaded(level: ServerLevel, x: Int, z: Int) { erosion(level).onChunkLoaded(x, z) }
@@ -253,7 +239,6 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private fun clearPlayerTransition(player: ServerPlayer, vararg previousKeys: String?) {
         (previousKeys.filterNotNull() + levelKey(player.serverLevel())).distinct().forEach { key ->
             captureServices[key]?.onDimensionTeleport(player)
-            guidanceServices[key]?.resetPlayerObservation(player)
         }
     }
 
@@ -276,10 +261,10 @@ class TraceServerRuntime(val server: MinecraftServer) {
         val surface = TraceSupportResolver.resolve(level, position, LIFECYCLE_SUPPORT_DEPTH)
         val rendered = surface?.position ?: position.add(0.0, 0.012, 0.0)
         if (!validWorldPoint(rendered.x, rendered.y, rendered.z)) return
-        val sequence = UUID.randomUUID()
-        if (!storage(level).addFootTrace(
+        val sequence = TrailField.unordered
+        if (!storage(level).deposit(
             FootTrace(
-                id = UUID.randomUUID(),
+                id = TrailField.id(player.uuid, surface?.support?.position ?: BlockPos.containing(rendered), kind),
                 levelKey = level.dimension().location().toString(),
                 x = rendered.x,
                 y = rendered.y,
@@ -405,9 +390,13 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private fun ownsVisualPlayer(player: ServerPlayer): Boolean = !stopping &&
         server.playerList.getPlayer(player.uuid) === player && TraceVisualFixtureGuard.allows(player.serverLevel())
 
+    private fun sceneIdle(store: TraceStorageManager) = !store.publicationPending(visualPosition(visualConnected)) &&
+        !store.publicationPending(visualPosition(visualDisconnected))
+
     private fun visualSeedReady(player: ServerPlayer): Boolean {
-        if (visualTransitionBusy) return false
+        if (visualTransitionBusy || waitingScene != null) return false
         val store = storage(player.serverLevel())
+        if (!sceneIdle(store)) return false
         return try {
             store.queryAnnotations(BlockPos(-20, 100, -20), BlockPos(20, 104, 20))
             visualPrior(store, visualDisconnected)
@@ -437,7 +426,7 @@ class TraceServerRuntime(val server: MinecraftServer) {
             return
         }
 
-        val sequence = UUID.nameUUIDFromBytes("traces-visual-route-v12".toByteArray())
+        val sequence = TrailField.unordered
         val points = buildList<Pair<Vec3, Float>> {
             var x = -1.5
             var z = -3.0
@@ -458,23 +447,23 @@ class TraceServerRuntime(val server: MinecraftServer) {
             }
         }
         var acceptedTraces = 0
-        points.forEachIndexed { index, (pos, facingYaw) ->
+        points.forEach { (pos, _) ->
             val surface = TraceSupportResolver.resolve(level, pos, LIFECYCLE_SUPPORT_DEPTH)
                 ?: throw IllegalStateException("visual trace fixture has no supporting block at $pos")
-            if (store.addFootTrace(
+            if (store.deposit(
                 FootTrace(
-                    id = UUID.nameUUIDFromBytes("traces-visual-v12-$index".toByteArray()),
+                    id = TrailField.id(player.uuid, surface.support.position),
                     levelKey = level.dimension().location().toString(),
-                    x = surface.position.x,
+                    x = surface.support.position.x + 0.5,
                     y = surface.position.y,
-                    z = surface.position.z,
-                    facingYaw = facingYaw,
+                    z = surface.support.position.z + 0.5,
+                    facingYaw = 0f,
                     movementClass = MovementClass.WALK,
                     strength = 1.0f,
                     sequenceId = sequence,
-                    sequenceIndex = index,
+                    sequenceIndex = 0,
                     createdAt = level.gameTime,
-                    sequenceEpoch = level.gameTime,
+                    sequenceEpoch = 0,
                     surviving = true,
                     sourcePlayerInternal = player.uuid,
                     support = surface.support,
@@ -500,8 +489,11 @@ class TraceServerRuntime(val server: MinecraftServer) {
     fun disconnectVisualFixture(level: ServerLevel, player: ServerPlayer) =
         transitionVisualFixture(level, player, visualDisconnected, visualConnected)
 
-    fun occludeVisualFixture(level: ServerLevel) {
-        check(TraceVisualFixtureGuard.allows(level)) { "Occluder needs an owned disposable visual fixture" }
+    fun occludeVisualFixture(player: ServerPlayer) {
+        check(ownsVisualPlayer(player)) { "Occluder needs an owned disposable visual fixture" }
+        val level = player.serverLevel()
+        // The walk can finish beyond the wall. Face it from within annotation reach.
+        player.teleportTo(level, 0.5, 101.0, -2.5, 0f, 19f)
         for (x in -1..1) {
             for (y in 101..103) {
                 level.setBlockAndUpdate(BlockPos(x, y, 1), Blocks.STONE.defaultBlockState())
@@ -534,14 +526,21 @@ class TraceServerRuntime(val server: MinecraftServer) {
     private fun visualNote(id: UUID, prior: TraceAnnotation?): TraceAnnotation {
         val pos = visualPosition(id)
         return TraceAnnotation(id = id, text = if (id == visualConnected) "Trail workshop" else "Unlinked note", icon = "pin",
-            color = 0xF2B84B, position = pos, targetBlock = pos.below(), team = GLOBAL_TEAM,
+            color = AnnotationComponents.colors.getValue("yellow"), position = pos, targetBlock = pos.below(), team = GLOBAL_TEAM,
             revision = nextFixtureRevision(prior), createdByInternal = visualAuthor, encodedEcho = makeVisualAnnotationEcho())
     }
 
     private fun transitionVisualFixture(level: ServerLevel, player: ServerPlayer, keep: UUID, remove: UUID) {
         check(level === player.serverLevel() && ownsVisualPlayer(player)) { "Transition requires an owned disposable visual fixture" }
-        if (visualTransitionBusy) { log.warn("TRACES_VISUAL_TRANSITION_REFUSED publication already active"); return }
+        if (visualTransitionBusy || waitingScene != null) { log.warn("TRACES_VISUAL_TRANSITION_REFUSED publication already active"); return }
         val store = storage(level)
+        // A field flush can hold either shard after the walk. Wait only before starting;
+        // never replay a rejected, partial or indeterminate two-note transition.
+        if (!sceneIdle(store)) {
+            waitingScene = SceneRequest(player, level, keep, remove, tickCounter.get() + 100)
+            log.info("TRACES_VISUAL_TRANSITION_WAIT prior publication pending")
+            return
+        }
         val prior: TraceAnnotation?
         val old: TraceAnnotation?
         val proposed: TraceAnnotation
@@ -555,8 +554,8 @@ class TraceServerRuntime(val server: MinecraftServer) {
         }
         visualTransitionBusy = true
         commitVisualFixtureTransition(proposed, old, { ownsVisualPlayer(player) && player.serverLevel() === level },
-            { done -> store.stageNote(UUID.randomUUID(), keep, prior?.revision, proposed, done) },
-            { retired, done -> store.stageNote(UUID.randomUUID(), retired.id, retired.revision, null, done) }) { success ->
+            { done -> store.stageNote(UUID.randomUUID(), keep, prior?.revision, proposed, done).also { log.info("Visual note admission: {}", it) } },
+            { retired, done -> store.stageNote(UUID.randomUUID(), retired.id, retired.revision, null, done).also { log.info("Visual removal admission: {}", it) } }) { success ->
             visualTransitionBusy = false
             if (!success) log.error("TRACES_VISUAL_TRANSITION_FAILED note={}", keep)
             else if (keep == visualConnected) log.info("TRACES_VISUAL_CONNECTED annotation={} revision={}", keep, proposed.revision)
@@ -618,6 +617,10 @@ class TraceServerRuntime(val server: MinecraftServer) {
                 }
                 level.setBlockAndUpdate(BlockPos(x, 100, z), surface.defaultBlockState())
             }
+        }
+        // Keep the artificial suspended platform legible even on templates with dark sky lighting.
+        for (x in -8..8 step 4) for (z in -20..16 step 4) {
+            level.setBlockAndUpdate(BlockPos(x, 104, z), Blocks.LIGHT.defaultBlockState())
         }
         for (z in 2..11) {
             for (y in 101..103) {

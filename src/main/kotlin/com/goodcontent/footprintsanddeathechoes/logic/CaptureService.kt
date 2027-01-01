@@ -2,6 +2,9 @@ package com.goodcontent.footprintsanddeathechoes.logic
 
 import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
 import com.goodcontent.footprintsanddeathechoes.domain.FootTrace
+import com.goodcontent.footprintsanddeathechoes.domain.TrailField
+import com.goodcontent.footprintsanddeathechoes.domain.TraceSupport
+import kotlin.math.floor
 import com.goodcontent.footprintsanddeathechoes.domain.MovementClass
 import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import net.minecraft.server.level.ServerLevel
@@ -36,11 +39,8 @@ class CaptureService(
     private data class PlayerState(
         var lastPos: net.minecraft.world.phys.Vec3,
         var lastTick: Long,
-        var sequenceId: UUID,
-        var sequenceIndex: Int,
         var eligibility: CaptureEligibility,
-        var hasTrace: Boolean,
-        var distanceSinceEmission: Double,
+        var lastSurface: TraceSupport? = null,
         var teleport: ObservedTeleport? = null,
     )
 
@@ -59,7 +59,7 @@ class CaptureService(
             else -> CaptureEligibility.GROUNDED
         }
         val state = states.getOrPut(uid) {
-            PlayerState(player.position(), level.gameTime, UUID.randomUUID(), 0, currentEligibility, false, 0.0)
+            PlayerState(player.position(), level.gameTime, currentEligibility)
         }
         val nextPos = player.position()
         val now = level.gameTime
@@ -67,7 +67,7 @@ class CaptureService(
         if (teleport != null) {
             state.teleport = null
             if (teleport.confirmed(nextPos, now)) {
-                breakSequence(state)
+                state.lastSurface = null
                 state.lastPos = nextPos
                 state.lastTick = now
                 state.eligibility = currentEligibility
@@ -75,11 +75,9 @@ class CaptureService(
             }
         }
         if (currentEligibility != CaptureEligibility.GROUNDED) {
-            if (state.hasTrace) breakSequence(state)
+            state.lastSurface = null
             state.lastTick = level.gameTime
             state.eligibility = currentEligibility
-            state.hasTrace = false
-            state.distanceSinceEmission = 0.0
             state.lastPos = player.position()
             return 0
         }
@@ -93,7 +91,7 @@ class CaptureService(
         state.eligibility = currentEligibility
         val discontinuity = player.lastPosDelta() > MAX_SEGMENT_DISTANCE || nextPos.distanceTo(state.lastPos) > MAX_SEGMENT_DISTANCE
         if (discontinuity) {
-            breakSequence(state)
+            state.lastSurface = null
             state.lastPos = nextPos
             return 0
         }
@@ -107,61 +105,26 @@ class CaptureService(
             else -> MovementClass.WALK
         }
 
-        val strength = when (movement) {
-            MovementClass.SPRINT -> 1.25f
-            MovementClass.SNEAK -> 0.6f
-            MovementClass.JUMP_LANDING -> 1.05f
-            else -> 1.0f
-        }
-
-        val points = mutableListOf<Vec3>()
-        if (!state.hasTrace) {
-            if (state.sequenceIndex > 0) {
-                state.sequenceId = UUID.randomUUID()
-                state.sequenceIndex = 0
-            }
-            points += if (sample == CaptureStep.SEGMENT) state.lastPos else nextPos
-            state.hasTrace = true
-            state.distanceSinceEmission = 0.0
-        }
-        val sampled = if (sample == CaptureStep.SEGMENT) {
-            sampleSegment(state.lastPos, nextPos, state.distanceSinceEmission, captureSpacing(movement), MAX_SEGMENT_POINTS - points.size)
-        } else SamplingResult(emptyList(), 0.0)
-        points += sampled.points
-        state.distanceSinceEmission = sampled.distanceSinceEmission
-        val yaw = player.yRot.takeIf { it.isFinite() } ?: 0f
         var emitted = 0
-        var omitted = sampled.truncated
-        for (point in points) {
-            val surface = TraceSupportResolver.resolve(level, point, FOOTPRINT_SUPPORT_DEPTH)
-            if (surface == null) { omitted = true; break }
-            if (storage.addFootTrace(FootTrace(
-                id = UUID.randomUUID(),
-                levelKey = level.dimension().location().toString(),
-                x = surface.position.x, y = surface.position.y, z = surface.position.z,
-                facingYaw = yaw,
-                movementClass = movement,
-                strength = strength,
-                sequenceId = state.sequenceId,
-                sequenceIndex = state.sequenceIndex,
-                createdAt = now,
-                sequenceEpoch = now,
-                surviving = true,
-                sourcePlayerInternal = player.uuid,
-                support = surface.support,
-            ))) { state.sequenceIndex++; emitted++ }
-            else { omitted = true; break }
-        }
-        if (omitted) breakSequence(state)
+        val from = state.lastPos
         state.lastPos = nextPos
+        fun enter(point: Vec3) {
+            val surface = TraceSupportResolver.resolve(level, point, FOOTPRINT_SUPPORT_DEPTH)
+            if (surface == null) { state.lastSurface = null; return }
+            if (state.lastSurface == surface.support) return
+            val block = surface.support.position
+            val trace = FootTrace(TrailField.id(uid, block), level.dimension().location().toString(),
+                block.x + 0.5, surface.position.y, block.z + 0.5, 0f, movement, 1f,
+                TrailField.unordered, 0, now, 0L, true, uid, support = surface.support)
+            if (storage.deposit(trace)) { state.lastSurface = surface.support; emitted++ }
+            else state.lastSurface = null
+        }
+        if (sample == CaptureStep.SEGMENT) {
+            if (state.lastSurface == null) enter(from)
+            crossedCells(from, nextPos, ::enter)
+        }
+        enter(nextPos)
         return emitted
-    }
-
-    private fun breakSequence(state: PlayerState) {
-        state.sequenceId = UUID.randomUUID()
-        state.sequenceIndex = 0
-        state.hasTrace = false
-        state.distanceSinceEmission = 0.0
     }
 
     private fun ServerPlayer.lastPosDelta(): Double {
@@ -181,6 +144,26 @@ class CaptureService(
         internal const val MAX_SEGMENT_POINTS = 16
         internal const val MAX_SEGMENT_DISTANCE = 8.0
         data class SamplingResult(val points: List<Vec3>, val distanceSinceEmission: Double, val truncated: Boolean = false)
+
+        /** Sample the interior of every intervening cell, never invent two visits at a corner. */
+        internal fun crossedCells(start: Vec3, end: Vec3, visit: (Vec3) -> Unit) {
+            fun boundary(a: Double, delta: Double) = when {
+                delta > 0 -> (floor(a) + 1 - a) / delta
+                delta < 0 -> (floor(a) - a) / delta
+                else -> Double.POSITIVE_INFINITY
+            }
+            val dx = end.x - start.x; val dz = end.z - start.z
+            var tx = boundary(start.x, dx); var tz = boundary(start.z, dz)
+            repeat(MAX_SEGMENT_POINTS) {
+                val t = minOf(tx, tz)
+                if (t >= 1.0) return
+                if (tx == t) tx += 1 / kotlin.math.abs(dx)
+                if (tz == t) tz += 1 / kotlin.math.abs(dz)
+                val next = minOf(tx, tz)
+                if (next >= 1.0) return
+                visit(start.lerp(end, (t + next) * .5))
+            }
+        }
 
         internal fun sampleSegment(start: Vec3, end: Vec3, carried: Double, spacing: Double = 0.75,
                                    maxPoints: Int = MAX_SEGMENT_POINTS): SamplingResult {

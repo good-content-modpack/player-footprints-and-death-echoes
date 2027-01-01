@@ -14,7 +14,6 @@ import net.minecraft.server.level.ServerLevel
 import net.minecraftforge.event.level.BlockEvent
 import net.minecraftforge.event.level.ChunkEvent
 import net.minecraftforge.eventbus.api.EventPriority
-import com.goodcontent.footprintsanddeathechoes.api.ReturnSummaryApi
 import com.goodcontent.footprintsanddeathechoes.storage.ArenaDuelArchiveApi
 import com.goodcontent.footprintsanddeathechoes.trace.TraceEpisodes
 object TracesForgeEvents {
@@ -85,7 +84,6 @@ object TracesForgeEvents {
         // ServerStopping closes and removes the archive owner before PlayerList's final
         // disconnects. A late logout must not create a second writer for that same world.
         TracesMod.runtimeIfPresent(player.server)?.onPlayerLogout(player)
-        ReturnSummaryApi.recordLogout(player)
         TraceEpisodes.forget(player)
         TracesNetwork.onPlayerLogout(player)
     }

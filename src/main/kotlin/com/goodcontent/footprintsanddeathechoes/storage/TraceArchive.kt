@@ -20,7 +20,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.zip.CRC32
 
-/** First-slice append-only snapshot archive. A manifest is the sole publication point. */
+/** One checkpoint plus bounded field patches. A manifest is the sole publication point. */
 internal object TraceArchive {
     private const val MANIFEST_MAGIC = 0x54524d46 // TRMF
     private const val SEGMENT_MAGIC = 0x54525347 // TRSG
@@ -36,7 +36,17 @@ internal object TraceArchive {
 
     internal class UnsupportedArchiveVersion(message: String) : IllegalStateException(message)
     internal class CorruptArchive(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
-    internal data class Snapshot(val payload: ByteArray, val revision: Long)
+    internal data class Snapshot(val payload: ByteArray, val revision: Long, val patches: List<FieldPatch> = emptyList()) {
+        fun restore(state: TraceShardState): TraceShardState {
+            patches.forEach { patch ->
+                state.applyPatch(patch)
+                require(state.counts().first <= 500_000 && state.estimatedFootBytes <= MAX_PAYLOAD_BYTES)
+            }
+            state.setArchiveRevision(revision)
+            state.loadedBase(revision, patches.size)
+            return state
+        }
+    }
     private data class Entry(val sequence: Long, val file: String, val digest: ByteArray, val revision: Long)
     private data class Manifest(val entries: List<Entry>, val revision: Long)
     private data class Published(val manifest: Manifest, val bytes: ByteArray, val snapshot: Snapshot)
@@ -56,8 +66,14 @@ internal object TraceArchive {
     /** Returns false when a delayed older/equal snapshot is superseded by published state. */
     fun publish(shard: Path, payload: ByteArray, revision: Long): Boolean = publish(shard, payload, revision, ::forceDirectory)
 
+    internal fun publish(shard: Path, payload: ByteArray, revision: Long, preflight: (Path) -> Unit): Boolean =
+        commit(shard, payload, revision, null, preflight)
+
+    fun append(shard: Path, patch: FieldPatch): Boolean =
+        commit(shard, patch.encode(), patch.revision, patch.base, ::forceDirectory)
+
     @Synchronized
-    internal fun publish(shard: Path, payload: ByteArray, revision: Long, preflight: (Path) -> Unit): Boolean {
+    private fun commit(shard: Path, payload: ByteArray, revision: Long, base: Long?, preflight: (Path) -> Unit): Boolean {
         require(revision >= 0) { "negative archive revision" }
         require(payload.size <= MAX_PAYLOAD_BYTES) { "snapshot exceeds $MAX_PAYLOAD_BYTES bytes" }
         Files.createDirectories(shard.parent)
@@ -67,11 +83,14 @@ internal object TraceArchive {
         val current = if (hasManifest(shard)) resolveLatest(shard) else null
         if (current != null && revision < current.manifest.revision) return false
         if (current != null && revision == current.manifest.revision) {
-            if (!current.snapshot.payload.contentEquals(payload)) return false
+            val published = current.snapshot.patches.lastOrNull()?.encode() ?: current.snapshot.payload
+            if (!published.contentEquals(payload)) return false
             // An exact retry after a rename/fsync error must still cross the durability barrier.
             forceDirectory(shard.parent)
             return true
         }
+        if (base != null && (current == null || base != current.manifest.revision ||
+                current.manifest.entries.size > MAX_FIELD_PATCHES)) return false
         val backup = backupPath(shard)
         // Only a backup whose ownership we could verify can be rotated and later pruned.
         val previousBackup = if (regularFileExists(backup)) readManifest(shard, backup) else null
@@ -81,9 +100,10 @@ internal object TraceArchive {
 
         val entry = stageSegment(shard, current?.manifest?.entries?.last()?.sequence ?: 0L, payload, revision)
         val manifestTemp = tempPath(manifestFile)
-        stageExact(manifestTemp, encodeManifest(Manifest(listOf(entry), revision)))
+        val chain = if (base == null) listOf(entry) else requireNotNull(current).manifest.entries + entry
+        stageExact(manifestTemp, encodeManifest(Manifest(chain, revision)))
 
-        // Every segment is a full snapshot. Rotate the verified head into the backup,
+        // Rotate the verified head into the backup,
         // publish the new head, and only then prune exact entries retired by this rotation.
         if (current != null) {
             val backupTemp = tempPath(backup)
@@ -152,16 +172,23 @@ internal object TraceArchive {
         val raw = readBounded(manifestFile, MAX_MANIFEST_BYTES)
         val manifest = parseManifest(shard, raw)
         onManifest(manifest.revision)
-        var latest: ByteArray? = null
-        for (entry in manifest.entries) {
+        var checkpoint: ByteArray? = null
+        val patches = mutableListOf<FieldPatch>()
+        for ((index, entry) in manifest.entries.withIndex()) {
             val segment = shard.resolveSibling(entry.file)
             if (!regularFileExists(segment)) throw CorruptArchive("Missing trace archive segment: ${entry.file}")
             val bytes = readBounded(segment, MAX_PAYLOAD_BYTES + FRAME_OVERHEAD)
             checkKnownVersion(bytes, SEGMENT_MAGIC, "segment")
             if (!MessageDigest.isEqual(sha256(bytes), entry.digest)) throw CorruptArchive("Segment checksum mismatch: ${entry.file}")
-            latest = structural("corrupt archive segment ${entry.file}") { decodeFrame(bytes, entry.sequence, entry.revision) }
+            structural("corrupt archive segment ${entry.file}") {
+                val frame = decodeFrame(bytes, entry.sequence, entry.revision)
+                if (index == 0) checkpoint = frame else {
+                    require(index <= MAX_FIELD_PATCHES)
+                    patches.add(FieldPatch.decode(frame, manifest.entries[index - 1].revision, entry.revision))
+                }
+            }
         }
-        return Published(manifest, raw, Snapshot(checkNotNull(latest), manifest.revision))
+        return Published(manifest, raw, Snapshot(checkNotNull(checkpoint), manifest.revision, patches))
     }
 
     private fun segmentName(shard: Path, sequence: Long): String =

@@ -3,20 +3,28 @@ package com.goodcontent.footprintsanddeathechoes.client
 import java.util.UUID
 import com.goodcontent.footprintsanddeathechoes.domain.CampaignSource
 
-internal enum class TraceLayer { SELF, OTHERS, PILLAGERS, DEATHS, NOTES, GUIDANCE }
+internal enum class TraceLayer { SELF, OTHERS, PILLAGERS, DEATHS, NOTES }
 
 /** Presentation only: changing a layer must not delete received history or alter subscriptions. */
 internal object TraceLayers {
     private val hidden = mutableSetOf<TraceLayer>()
+    private val muted = mutableSetOf<UUID>()
+    var revision = 0L
+        private set
     fun restore(names: String) {
+        revision++
+        muted.clear()
         hidden.clear()
         val selected = names.split(',').map { it.trim() }.toSet()
         TraceLayer.values().filterTo(hidden) { it.name in selected }
+        selected.filter { it.startsWith("player:") }.mapNotNullTo(muted) { runCatching { UUID.fromString(it.substringAfter(':')) }.getOrNull() }
     }
-    fun stored() = TraceLayer.values().filter(hidden::contains).joinToString(",") { it.name }
+    fun stored() = (TraceLayer.values().filter(hidden::contains).map { it.name } + muted.sorted().map { "player:$it" }).joinToString(",")
+    fun togglePlayer(id: UUID) { revision++; if (!muted.remove(id)) muted.add(id) }
+    fun muted(id: UUID) = id in muted
     fun shown(layer: TraceLayer) = layer !in hidden
-    fun toggle(layer: TraceLayer) { if (!hidden.remove(layer)) hidden.add(layer) }
-    fun footprint(owner: UUID?, viewer: UUID, own: Boolean = false) = shown(when {
+    fun toggle(layer: TraceLayer) { revision++; if (!hidden.remove(layer)) hidden.add(layer) }
+    fun footprint(owner: UUID?, viewer: UUID, own: Boolean = false) = owner !in muted && shown(when {
         CampaignSource.of(owner) != null -> TraceLayer.PILLAGERS
         owner == viewer || own -> TraceLayer.SELF
         else -> TraceLayer.OTHERS

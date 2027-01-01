@@ -4,6 +4,8 @@ import com.goodcontent.footprintsanddeathechoes.domain.TraceSupport
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.level.Level
+import net.minecraft.world.level.block.SnowLayerBlock
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
 import net.minecraft.world.phys.shapes.VoxelShape
@@ -29,7 +31,9 @@ object TraceSupportResolver {
         for (y in startY downTo maxOf(level.minBuildHeight, startY - maxDepth.coerceAtLeast(0))) {
             val blockPos = BlockPos(x, y, z)
             val state = chunk.getBlockState(blockPos)
-            if (state.isAir) continue
+            // Snow layers are temporary cover, not a second persistent floor. Keep the
+            // backing support through accumulation and melt (including the empty first layer).
+            if (state.isAir || state.block is SnowLayerBlock) continue
             val shape = state.getCollisionShape(level, blockPos, CollisionContext.empty())
             val top = sampledTraceTop(shape, localX, localZ, point.y - blockPos.y) ?: continue
             return ResolvedTraceSurface(
@@ -40,6 +44,12 @@ object TraceSupportResolver {
         return null
     }
 
+}
+
+/** Visible snow is one eighth taller than collision, even at the first layer. */
+internal fun visibleSnow(level: Level, support: BlockPos): Double {
+    val above = level.getBlockState(support.above())
+    return if (above.block is SnowLayerBlock) above.getValue(SnowLayerBlock.LAYERS) / 8.0 else 0.0
 }
 
 internal const val CAPTURED_TRACE_OFFSET = 0.012

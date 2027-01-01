@@ -311,6 +311,7 @@ data class TraceTileSnapshotPacket(
     val pageIndex: Int,
     val pageCount: Int,
     val traces: List<VisibleTraceDto>,
+    val baseRevision: Long? = null,
 ) {
     fun encode(buf: FriendlyByteBuf) {
         require(generation >= 0L && dimension.length <= 256 && revision >= 0L) { "trace tile identity is invalid" }
@@ -319,6 +320,8 @@ data class TraceTileSnapshotPacket(
         buf.writeVarLong(generation); buf.writeUtf(dimension, 256)
         buf.writeInt(chunkX); buf.writeInt(chunkZ); buf.writeVarLong(revision)
         buf.writeVarInt(pageIndex); buf.writeVarInt(pageCount)
+        buf.writeBoolean(baseRevision != null)
+        baseRevision?.let { require(pageCount == 1 && it in 0 until revision); buf.writeVarLong(it) }
         val ownersById = linkedMapOf<java.util.UUID, com.goodcontent.footprintsanddeathechoes.dto.TraceOwner>()
         traces.forEach { trace ->
             trace.owner?.let { owner ->
@@ -352,6 +355,7 @@ data class TraceTileSnapshotPacket(
             val revision = buf.readVarLong().also { require(it >= 0L) { "trace tile revision is invalid" } }
             val pageIndex = buf.readVarInt(); val pageCount = buf.readVarInt()
             require(pageCount in 1..4096 && pageIndex in 0 until pageCount) { "trace tile page is invalid" }
+            val base = if (buf.readBoolean()) buf.readVarLong().also { require(pageCount == 1 && it in 0 until revision) } else null
             val ownerCount = buf.readVarInt()
             require(ownerCount in 0..MAX_TRACE_TILE_PAGE_RECORDS) { "trace owner dictionary is too large" }
             val owners = List(ownerCount) {
@@ -370,7 +374,7 @@ data class TraceTileSnapshotPacket(
                 readVisibleTrace(buf).copy(owner = if (reference == 0) null else owners[reference - 1])
             }
             require(used.size == ownerCount) { "unrelated trace owner dictionary entry" }
-            return TraceTileSnapshotPacket(generation, dimension, chunkX, chunkZ, revision, pageIndex, pageCount, traces)
+            return TraceTileSnapshotPacket(generation, dimension, chunkX, chunkZ, revision, pageIndex, pageCount, traces, base)
         }
     }
 }

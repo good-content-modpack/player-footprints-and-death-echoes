@@ -109,6 +109,8 @@ dependencies {
 }
 
 sourceSets {
+    // Compile the Robot capture assertions and their image/diagnostic regressions with the JVM suite.
+    named("test") { java.srcDir("scripts/visual-validation") }
     create("echoPrototype") {
         compileClasspath += sourceSets["main"].output + sourceSets["main"].compileClasspath
         runtimeClasspath += sourceSets["main"].output + sourceSets["main"].runtimeClasspath + output
@@ -359,12 +361,8 @@ tasks {
             clientConfig.parentFile.mkdirs()
             clientConfig.writeText("""
                 revealByDefault = false
-                guidanceStrengthFloor = 0.03
-                referenceDensity = 8.0
-                minVisibleAlpha = 0.07
                 maxRenderDistance = 16
                 recencyWindowMinutes = 20
-                guidancePulseSpeed = 0.08
                 annotationLabelDistance = 32
                 visualDiagnostics = true
             """.trimIndent() + "\n")

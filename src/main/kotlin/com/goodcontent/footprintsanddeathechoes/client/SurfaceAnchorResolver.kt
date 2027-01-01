@@ -5,6 +5,7 @@ import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
 import com.goodcontent.footprintsanddeathechoes.domain.TraceKind
 import com.goodcontent.footprintsanddeathechoes.logic.CAPTURED_TRACE_OFFSET
 import com.goodcontent.footprintsanddeathechoes.logic.collisionTopAt
+import com.goodcontent.footprintsanddeathechoes.logic.visibleSnow
 import net.minecraft.world.phys.shapes.VoxelShape
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.client.renderer.LevelRenderer
@@ -56,16 +57,16 @@ object SurfaceAnchorResolver {
         val support = trace.support
         if (support == null) {
             if (trace.kind == TraceKind.FOOTPRINT) return null
-            val light = LevelRenderer.getLightColor(level, BlockPos.containing(centerX, trace.y, centerZ))
-            return flatQuad(centerX, trace.y + SURFACE_OFFSET, centerZ, angle, width, length, light)
+            return flatQuad(centerX, trace.y + SURFACE_OFFSET, centerZ, angle, width, length, 0x00F000F0)
         }
         if (!level.hasChunkAt(support.position)) return null
         val state = level.getBlockState(support.position)
         if (state.isAir || BuiltInRegistries.BLOCK.getKey(state.block) != support.blockId) return null
         val shape = state.getCollisionShape(level, support.position)
         if (!matchesFootprintSurface(shape, trace.x - support.position.x, trace.y - support.position.y, trace.z - support.position.z)) return null
-        val light = LevelRenderer.getLightColor(level, support.position.above())
-        return flatQuad(centerX, trace.y + SURFACE_OFFSET, centerZ, angle, width, length, light)
+        val snow = visibleSnow(level, support.position)
+        val height = if (snow > 0) support.position.y + 1 + snow else trace.y
+        return flatQuad(centerX, height + SURFACE_OFFSET, centerZ, angle, width, length, 0x00F000F0)
     }
 
     fun annotationQuad(level: Level, annotation: VisibleAnnotationDto): SurfaceQuad? =

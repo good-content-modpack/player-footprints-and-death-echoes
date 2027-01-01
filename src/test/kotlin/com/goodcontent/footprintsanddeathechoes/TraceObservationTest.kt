@@ -58,7 +58,9 @@ class TraceObservationTest {
     @Test fun malformedOwnerReferencesAndDictionariesAreRejected() {
         fun header(buffer: FriendlyByteBuf, count: Int) {
             buffer.writeVarLong(1); buffer.writeUtf("minecraft:overworld"); buffer.writeInt(0); buffer.writeInt(0)
-            buffer.writeVarLong(1); buffer.writeVarInt(0); buffer.writeVarInt(1); buffer.writeVarInt(count)
+            buffer.writeVarLong(1); buffer.writeVarInt(0); buffer.writeVarInt(1)
+            buffer.writeBoolean(false) // replacement page, not a field delta
+            buffer.writeVarInt(count)
         }
         listOf(-1, 1025).forEach { count ->
             val buffer = FriendlyByteBuf(Unpooled.buffer())

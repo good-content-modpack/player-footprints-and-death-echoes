@@ -3,7 +3,6 @@ package com.goodcontent.footprintsanddeathechoes.client
 import com.goodcontent.footprintsanddeathechoes.config.TracesConfig
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleAnnotationDto
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
-import com.goodcontent.footprintsanddeathechoes.dto.GuidanceRouteDto
 import com.goodcontent.footprintsanddeathechoes.network.MAX_TRACE_TILE_PAGE_RECORDS
 import com.goodcontent.footprintsanddeathechoes.network.TracesNetwork
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleBloodPoolDto
@@ -37,10 +36,6 @@ object TracesClientState {
     private var campaign: CampaignCache? = null
     internal fun campaignDecals(dimension: String) = if (dimension == traceDimension) campaign?.decals.orEmpty() else emptyList()
     private val annotations = mutableListOf<VisibleAnnotationDto>()
-    private val guidanceRoutes = mutableListOf<GuidanceRouteDto>()
-    private var guidanceSnapshot: List<GuidanceRouteDto> = emptyList()
-    var guidancePayloadRevision: Long = 0L
-        private set
     private val bloodPools = mutableListOf<VisibleBloodPoolDto>()
     private val deathEchoes = mutableListOf<ClientDeathEcho>()
     private val advertisedDeathEchoes = linkedMapOf<Pair<String, Long>, VisibleDeathEchoDto>()
@@ -140,6 +135,7 @@ object TracesClientState {
         pageIndex: Int,
         pageCount: Int,
         pageTraces: List<VisibleTraceDto>,
+        baseRevision: Long? = null,
     ): Boolean {
         if (pageCount !in 1..MAX_TILE_PAGES || pageIndex !in 0 until pageCount || revision < 0L ||
             pageTraces.size > MAX_TRACE_TILE_PAGE_RECORDS) return false
@@ -151,6 +147,8 @@ object TracesClientState {
         if (generation != traceGeneration || dimension != traceDimension) return false
         val current = traceTiles[key]
         var pending = pendingTraceTiles[key]
+        if (baseRevision != null && (pageCount != 1 || current?.revision != baseRevision || pending != null ||
+                revision <= baseRevision || key in staleTraceTiles)) return false
         if (revision < (current?.revision ?: 0) || revision < (staleTraceTiles[key] ?: 0)) return false
         if (current != null && revision == current.revision) {
             if (pending == null) staleTraceTiles.remove(key)
@@ -176,18 +174,27 @@ object TracesClientState {
         pendingTraceRecords += delta
         pending.pages[pageIndex] = pageTraces.toList()
         if (pending.pages.size != pending.pageCount) return false
-        val replacement = (0 until pending.pageCount).flatMap { pending.pages.getValue(it) }
+        val replacement = if (baseRevision == null) (0 until pending.pageCount).flatMap { pending.pages.getValue(it) }
+        else mergeFieldRows(requireNotNull(current).traces, pageTraces)
+        if (replacement.size > MAX_CLIENT_TILE_RECORDS) { discardPendingAsStale(key); return false }
         discardPending(key)
         staleTraceTiles.remove(key)
         val next = CompletedTraceTile(revision, replacement)
         if (current != next) {
             traceTiles[key] = next
-            FootprintRenderCache.invalidateCell(key.chunkX, key.chunkZ)
-            footprintPayloadRevision++
+            indexTile(key, current?.traces.orEmpty(), replacement)
             flattenedDirty = true
             lastPayloadTraceCount += next.traces.size - (current?.traces?.size ?: 0)
         }
         return true
+    }
+
+    private fun indexTile(key: TraceTileKey, old: List<VisibleTraceDto>, rows: List<VisibleTraceDto>) {
+        TrailIndex.replace(key, rows)
+        if (old.filterNot { it.isPlayerField() } != rows.filterNot { it.isPlayerField() }) {
+            FootprintRenderCache.invalidateCell(key.chunkX, key.chunkZ)
+            footprintPayloadRevision++
+        }
     }
 
     fun evictTraceTiles(generation: Long, dimension: String, keys: Collection<TraceTileKey>) {
@@ -199,14 +206,12 @@ object TracesClientState {
             val removed = traceTiles.remove(key)
             if (removed != null) {
                 lastPayloadTraceCount -= removed.traces.size
-                FootprintRenderCache.invalidateCell(key.chunkX, key.chunkZ)
+                indexTile(key, removed.traces, emptyList())
                 changed = true
             }
         }
         if (changed) {
-            // Same-subscription eviction changes geometry, not the ownership of a queued hint.
-            // Its next proximity scan decides whether nearby evidence still exists.
-            footprintPayloadRevision++
+            // Only physical marks use footprintPayloadRevision.
             flattenedDirty = true
         }
     }
@@ -231,6 +236,7 @@ object TracesClientState {
         lastPayloadAtMillis = 0L
         traces.clear()
         traceTiles.clear()
+        TrailIndex.clear()
         pendingTraceTiles.clear()
         pendingTraceRecords = 0
         staleTraceTiles.clear()
@@ -251,9 +257,6 @@ object TracesClientState {
         bloodPools.clear()
         deathEchoes.clear()
         annotations.clear()
-        guidanceRoutes.clear()
-        guidanceSnapshot = emptyList()
-        guidancePayloadRevision++
         sessionLoginGameTime = 0L
         lastPayloadTraceCount = 0
         lastPayloadAnnotationCount = 0
@@ -287,15 +290,6 @@ object TracesClientState {
             }
         }
         locallyAcknowledged.retainUnseen(annotations.asSequence().filterNot { it.seen }.map { it.id to it.revision }.toSet())
-        val nextGuidance = payload.guidanceRoutes.filter {
-            !locallyAcknowledged.suppresses(it.targetAnnotationId to it.targetRevision, now)
-        }
-        if (guidanceRoutes != nextGuidance) {
-            guidanceRoutes.clear()
-            guidanceRoutes.addAll(nextGuidance)
-            guidanceSnapshot = nextGuidance
-            guidancePayloadRevision++
-        }
         bloodPools.clear()
         bloodPools.addAll(payload.bloodPools)
         advertisedDeathEchoes.clear()
@@ -362,7 +356,6 @@ object TracesClientState {
         return true
     }
     fun visibleAnnotations(): List<VisibleAnnotationDto> = annotations.toList()
-    fun visibleGuidance(): List<GuidanceRouteDto> = guidanceSnapshot
     fun visibleBloodPools(): List<VisibleBloodPoolDto> = bloodPools.toList()
     fun visibleDeathEchoes(): List<ClientDeathEcho> = deathEchoes.toList()
 
@@ -491,10 +484,6 @@ object TracesClientState {
         if (!traceTileMode || !hasResponse || annotations.none { it.id == annotation.id && it.revision == annotation.revision }) return
         val key = annotation.id to annotation.revision
         if (!locallyAcknowledged.admit(key, net.minecraft.Util.getMillis())) return
-        if (guidanceRoutes.removeIf { it.targetAnnotationId == annotation.id && it.targetRevision == annotation.revision }) {
-            guidanceSnapshot = guidanceRoutes.toList()
-            guidancePayloadRevision++
-        }
         TracesNetwork.acknowledgeAnnotations(traceGeneration, traceDimension, listOf(annotation))
     }
 }

@@ -3,6 +3,7 @@ package com.goodcontent.footprintsanddeathechoes.client
 import com.goodcontent.footprintsanddeathechoes.dto.VisibleTraceDto
 import com.goodcontent.footprintsanddeathechoes.domain.TraceKind
 import com.goodcontent.footprintsanddeathechoes.domain.CampaignSource
+import com.goodcontent.footprintsanddeathechoes.logic.visibleSnow
 import net.minecraft.world.phys.Vec3
 import java.util.UUID
 import net.minecraft.world.level.Level
@@ -90,6 +91,7 @@ object FootprintRenderCache {
     }
 
     fun invalidateTerrainCell(chunkX: Int, chunkZ: Int) {
+        TrailIndex.terrain(chunkX, chunkZ)
         invalidateCell(chunkX, chunkZ)
         observationCells.remove(FootprintCellKey(Math.floorDiv(chunkX, 4), Math.floorDiv(chunkZ, 4)))
         terrainRevision++
@@ -128,7 +130,7 @@ object FootprintRenderCache {
         val started = System.nanoTime()
         val dirty = invalidatedCells.drain()
         dirty.forEach { key ->
-            val rows = local(key)
+            val rows = local(key).filterNot { it.isPlayerField() }
             trackTerrain(key, level, rows)
             val resolved = resolve(level, rows)
             if (resolved.isEmpty()) cells.remove(key)
@@ -210,11 +212,13 @@ object FootprintRenderCache {
                     mark.width.toDouble(), mark.length.toDouble(),
                 )
                     ?: return@mapNotNull null
-                val chevron = CampaignDecal.fromArchive(mark.trace, mark.color)
+                val snow = mark.trace.support?.let { visibleSnow(level, it.position) } ?: 0.0
+                val chevron = CampaignDecal.fromArchive(mark.trace, mark.color, snow)
                 val quads = if (chevron == null && mark.trace.kind == TraceKind.FOOTPRINT) {
                     val support = mark.trace.support ?: return@mapNotNull null
                     fun clip(piece: SurfaceQuad) = FootprintClipper.clip(piece, support.position.y, mark.trace.y) { pos ->
-                        if (!level.hasChunkAt(pos)) null else level.getBlockState(pos).getCollisionShape(level, pos)
+                        if (!level.hasChunkAt(pos) || visibleSnow(level, pos) != snow) null
+                        else level.getBlockState(pos).getCollisionShape(level, pos)
                     }
                     if (CampaignSource.of(mark.trace.owner?.id) == CampaignSource.MEMBER)
                         FootprintClipper.campaignTread(quad).flatMap(::clip) else clip(quad)

@@ -6,7 +6,7 @@ import re
 import sys
 
 EXPECTED = {
-    "footTrafficProbeIsReadOnly", "persistenceSurvivesRestart", "waterErasesTraces",
+    "trailFieldReadsAreStable", "persistenceSurvivesRestart", "waterErasesTraces",
     "loadedSupportLossPhysicallyErasesWithoutRenumbering", "rainExposureErodesOnlyUncoveredTrace",
     "annotationPersistsAfterTargetBlockReplaced", "globalTeamVisibleToSecondPlayer",
     "annotationOwnershipAndRevisionAreEnforced", "annotationEchoPersistsRevisesAndDeletesAtomically",

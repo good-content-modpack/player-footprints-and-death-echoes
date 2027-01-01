@@ -73,6 +73,34 @@ class TraceShardState {
         private set
     private var generation: Long = 0
     private var nextTileRevision: Long = 1
+    private val changes = FieldChanges()
+    private val dirtyFields = linkedMapOf<UUID, Long>()
+    private var fullSaveAt = 0L
+    private var durableRevision = -1L
+    private var patches = 0
+
+    internal fun delta(tile: TraceTileId, from: Long): List<FootTrace>? =
+        changes.since(tile, from)?.map { tracesById[it] ?: return null }
+
+    internal fun loadedBase(revision: Long, depth: Int) {
+        durableRevision = revision; patches = depth
+        dirtyFields.clear(); fullSaveAt = 0
+    }
+
+    internal fun patch(): FieldPatch? {
+        if (durableRevision < 0 || fullSaveAt != 0L || patches >= MAX_FIELD_PATCHES ||
+            dirtyFields.size !in 1..MAX_PATCH_ROWS) return null
+        return FieldPatch(durableRevision, archiveRevision, generation,
+            dirtyFields.keys.associateWith { tracesById[it] }, tileRevisions.toMap())
+    }
+
+    internal fun published(revision: Long, through: Long, patch: Boolean) {
+        durableRevision = revision
+        patches = if (patch) patches + 1 else 0
+        if (fullSaveAt <= through) fullSaveAt = 0
+        dirtyFields.entries.removeIf { it.value <= through }
+        clearDirtyIfUnchanged(through)
+    }
     private var archiveRevision: Long = 0
     /** Path-invalidating revision. Additive captures and non-erasing rain retain valid routes. */
     private var guidanceRevision: Long = 0
@@ -95,6 +123,7 @@ class TraceShardState {
 
     @Synchronized
     fun markDirty() {
+        fullSaveAt = generation + 1
         generation++
         archiveRevision++
         dirty = true
@@ -204,7 +233,28 @@ class TraceShardState {
         footTraces += trace
         estimatedFootBytes += traceStorageBytes(trace)
         indexTrace(trace)
-        markTraceTilesDirty(setOf(TraceTileId.containing(trace.blockPos)))
+        markTraceTilesDirty(setOf(TraceTileId.containing(trace.blockPos)), trace.id)
+    }
+
+    internal fun replaceField(old: FootTrace, next: FootTrace) {
+        check(old.id == next.id && tracesById[old.id] === old && canAdvanceTiles(1))
+        val tile = TraceTileId.containing(next.blockPos)
+        check(tile == TraceTileId.containing(old.blockPos))
+        footTraces.replace(next)
+        estimatedFootBytes += traceStorageBytes(next) - traceStorageBytes(old)
+        replaceIndexedTrace(old, next)
+        markTraceTilesDirty(setOf(tile), next.id)
+    }
+
+    internal fun applyPatch(patch: FieldPatch) {
+        for ((id, row) in patch.rows) {
+            tracesById[id]?.let { old ->
+                footTraces.remove(old); removeIndexedTrace(old); estimatedFootBytes -= traceStorageBytes(old)
+            }
+            if (row != null) addLoadedFootTrace(row)
+        }
+        replaceLoadedTileRevisions(patch.tiles)
+        setArchiveRevision(patch.revision)
     }
 
     /** Atomically inserts a capture unless its stable ID is already present. */
@@ -362,6 +412,7 @@ class TraceShardState {
         if (!canAdvanceTiles(changedTiles.size)) return
         var erased = false
         for (trace in changes) {
+            dirtyFields[trace.id] = generation + 1
             val next = trace.strength * multiplier
             if (next <= 0.04f) {
                 if (footTraces.remove(trace)) {
@@ -396,7 +447,7 @@ class TraceShardState {
             footTraces.replace(updated)
             replaceIndexedTrace(trace, updated)
         }
-        markTraceTilesDirty(setOf(TraceTileId.containing(trace.blockPos)))
+        markTraceTilesDirty(setOf(TraceTileId.containing(trace.blockPos)), trace.id)
         return true
     }
 
@@ -415,6 +466,7 @@ class TraceShardState {
                                           capturedGeneration: Long, publishedRevision: Long) {
         val sameGeneration = generation == capturedGeneration
         applyNoteContent(id, replacement, requestId)
+        loadedBase(publishedRevision, 0)
         if (sameGeneration) {
             generation++
             archiveRevision = publishedRevision
@@ -521,7 +573,7 @@ class TraceShardState {
         if (!canAdvanceTiles(tiles.size)) return 0
         val removed = matches.filter { footTraces.remove(it) }
         if (removed.isEmpty()) return 0
-        removed.forEach { removeIndexedTrace(it); estimatedFootBytes -= traceStorageBytes(it) }
+        removed.forEach { dirtyFields[it.id] = generation + 1; removeIndexedTrace(it); estimatedFootBytes -= traceStorageBytes(it) }
         invalidateGuidance()
         markTraceTilesDirty(tiles)
         return removed.size
@@ -632,9 +684,13 @@ class TraceShardState {
         }
     }
 
-    private fun markTraceTilesDirty(tiles: Set<TraceTileId>) {
+    private fun markTraceTilesDirty(tiles: Set<TraceTileId>, id: UUID? = null) {
         if (tiles.isEmpty()) return
-        tiles.forEach { tileRevisions[it] = nextTileRevision++ }
-        markDirty()
+        generation++; archiveRevision++; dirty = true
+        if (id != null) dirtyFields[id] = generation
+        tiles.forEach { tile ->
+            val previous = tileRevisions.put(tile, nextTileRevision++) ?: 0L
+            changes.record(tile, previous, id?.takeIf { tracesById[it]?.surviving == true })
+        }
     }
 }

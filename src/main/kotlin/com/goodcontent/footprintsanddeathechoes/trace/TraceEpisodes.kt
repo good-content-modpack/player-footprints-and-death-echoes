@@ -1,10 +1,6 @@
 package com.goodcontent.footprintsanddeathechoes.trace
 
 import com.goodcontent.footprintsanddeathechoes.api.event.TraceEpisodeEvent
-import com.goodcontent.footprintsanddeathechoes.storage.ShardRead
-import com.goodcontent.footprintsanddeathechoes.diagnostics.RuntimeDiagnostics
-import com.goodcontent.footprintsanddeathechoes.storage.TraceReadUnavailableException
-import com.goodcontent.footprintsanddeathechoes.storage.TraceStorageManager
 import net.minecraft.core.BlockPos
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.Tag
@@ -36,39 +32,6 @@ object TraceEpisodes {
         post(player, TraceEpisodeEvent.Kind.COMMITTED, state)
         state.committedPublished = true
         save(player, state)
-    }
-
-    fun checkReturn(player: ServerPlayer, storage: TraceStorageManager) {
-        if (player.tickCount % 20 != 0) return
-        val state = state(player) ?: return
-        if (player.serverLevel().dimension().location() != state.dimension) {
-            if (!state.armed) { state.armed = true; save(player, state) }
-            return
-        }
-        val center = player.blockPosition()
-        if (center.distSqr(state.origin) > 16.0 * 16.0) {
-            if (!state.armed) { state.armed = true; save(player, state) }
-            return
-        }
-        if (!state.armed) return
-        // An archive shard can still be loading after a new trace is recorded. Keep the
-        // journey armed and retry on the next player tick instead of throwing on the server thread.
-        val oldOwnTrace = try {
-            storage.queryTraces(
-                BlockPos(center.x - 8, center.y - 8, center.z - 8),
-                BlockPos(center.x + 8, center.y + 8, center.z + 8),
-            ).any { it.sourcePlayerInternal == player.uuid && it.createdAt <= player.serverLevel().gameTime - 6000 }
-        } catch (error: TraceReadUnavailableException) {
-            if (error.status != ShardRead.Loading) {
-                RuntimeDiagnostics.event("persistence", "trace.return", "deferred", "archive_not_ready")
-            }
-            return
-        }
-        if (oldOwnTrace) {
-            returns.remove(player.uuid)
-            clear(player)
-            post(player, TraceEpisodeEvent.Kind.RETURNED, state)
-        }
     }
 
     fun forget(player: ServerPlayer) { returns.remove(player.uuid) }
@@ -108,12 +71,6 @@ object TraceEpisodes {
         root.putBoolean("armed", state.armed)
         root.putBoolean("committedPublished", state.committedPublished)
         persisted.put(ROOT, root)
-        player.persistentData.put(Player.PERSISTED_NBT_TAG, persisted)
-    }
-
-    private fun clear(player: ServerPlayer) {
-        val persisted = player.persistentData.getCompound(Player.PERSISTED_NBT_TAG)
-        persisted.remove(ROOT)
         player.persistentData.put(Player.PERSISTED_NBT_TAG, persisted)
     }
 

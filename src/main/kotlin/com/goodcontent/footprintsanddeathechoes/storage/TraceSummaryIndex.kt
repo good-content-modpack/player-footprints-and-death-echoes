@@ -7,7 +7,7 @@ import com.goodcontent.footprintsanddeathechoes.util.TraceShardId
 import java.util.UUID
 
 /** Archive-wide compact summaries. All iteration and contribution changes have a server-tick budget. */
-internal class TraceSummaryIndex {
+internal class TraceSummaryIndex(private val includeLegacyMetrics: Boolean = true) {
     private class HeightStrength(var total: Double = 0.0, var count: Long = 0)
     private class Summary(
         var generation: Long, var archiveRevision: Long,
@@ -41,12 +41,12 @@ internal class TraceSummaryIndex {
         data class Trace(val row: FootTrace, val sign: Int) : Delta
         data class Note(val row: TraceAnnotation, val sign: Int) : Delta
     }
-    private class Work(val id: TraceShardId, val state: TraceShardState) : SummaryMutationObserver {
+    private inner class Work(val id: TraceShardId, val state: TraceShardState) : SummaryMutationObserver {
         val next = Summary(state.currentGeneration(), state.archiveRevision())
         val horizons = state.summaryHorizons()
         var tracePosition: SummaryRowPosition? = null
         var notePosition: SummaryRowPosition? = null
-        var phase = Phase.READ_TRACES
+        var phase = if (includeLegacyMetrics) Phase.READ_TRACES else Phase.READ_NOTES
         var entries: Iterator<Map.Entry<*, *>>? = null
         var ids: Iterator<UUID>? = null
         val deltas = ArrayDeque<Delta>()
@@ -54,7 +54,7 @@ internal class TraceSummaryIndex {
         init { state.attachSummaryObserver(this) }
 
         override fun trace(trace: FootTrace, position: SummaryRowPosition, sign: Int) {
-            if (invalidated || !trace.surviving) return
+            if (!includeLegacyMetrics || invalidated || !trace.surviving) return
             if (phase > Phase.READ_NOTES) defer(Delta.Trace(trace, sign))
             else if (phase == Phase.READ_NOTES || position.ordinal > horizons.first || tracePosition?.let { position <= it } == true)
                 next.trace(trace, sign)
@@ -125,8 +125,10 @@ internal class TraceSummaryIndex {
         if (observes(id, state)) return
         val cached = summaries[id]
         if (cached == null || cached.generation != before) { schedule(id); return }
-        old?.let { cached.trace(it, -1); adjustGlobalTrace(it, -1) }
-        next?.let { cached.trace(it, 1); adjustGlobalTrace(it, 1) }
+        if (includeLegacyMetrics) {
+            old?.let { cached.trace(it, -1); adjustGlobalTrace(it, -1) }
+            next?.let { cached.trace(it, 1); adjustGlobalTrace(it, 1) }
+        }
         cached.generation = state.currentGeneration()
         cached.archiveRevision = state.archiveRevision()
     }

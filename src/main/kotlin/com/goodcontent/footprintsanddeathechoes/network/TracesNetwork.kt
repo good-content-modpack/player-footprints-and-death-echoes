@@ -33,7 +33,7 @@ internal fun nextTraceTileWireRevision(lastSent: Long?, previousStorageRevision:
 
 object TracesNetwork {
     private val logger = LogUtils.getLogger()
-    internal const val PROTOCOL = "footprints_and_death_echoes_v15"
+    internal const val PROTOCOL = "footprints_and_death_echoes_v16"
     private val streamer by lazy {
         TraceServerStream(
             send = { player, packet -> channel.send(PacketDistributor.PLAYER.with { player }, packet) },
@@ -91,7 +91,6 @@ object TracesNetwork {
             val min = net.minecraft.core.BlockPos(pos.x - blockRadius, level.minBuildHeight, pos.z - blockRadius)
             val max = net.minecraft.core.BlockPos(pos.x + blockRadius, level.maxBuildHeight - 1, pos.z + blockRadius)
             val runtime = TracesMod.getRuntime(level.server)
-            val guidance = runtime.guidance(level).query(sender)
             val deathData = runtime.availableDeathTraces(level)
             val minX = min.x.toDouble(); val maxX = max.x.toDouble()
             val minZ = min.z.toDouble(); val maxZ = max.z.toDouble()
@@ -113,9 +112,6 @@ object TracesNetwork {
             val response = TraceQueryResponsePacket(
                 traces = emptyList(),
                 annotations = visibleAnnotations,
-                guidanceRoutes = guidance.routes,
-                guidanceTotal = guidance.totalReachable,
-                guidanceTruncated = guidance.truncated,
                 bloodPools = bloodPools,
                 deathEchoes = deathEchoes,
                 subscriptionGeneration = subscription.generation,
@@ -184,6 +180,7 @@ object TracesNetwork {
                     msg.pageIndex,
                     msg.pageCount,
                     msg.traces.map { it.copy(own = it.owner != null && it.owner.id == net.minecraft.client.Minecraft.getInstance().player?.uuid) },
+                    msg.baseRevision,
                 )
             } }
         }

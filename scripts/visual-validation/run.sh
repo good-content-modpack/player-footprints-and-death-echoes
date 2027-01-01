@@ -55,7 +55,8 @@ SHADER_PACK_JSON=null
 if [[ "${TRACES_SHADER_COMPAT:-0}" == "1" ]]; then
   GRADLE_ARGS+=("-PtracesShaderCompat=true")
   SHADER_COMPAT=true
-  SHADER_PACK_JSON='"ComplementaryReimagined_r5.8.1.zip"'
+  SHADER_PACK="Mellow-v3.5.1.zip"
+  SHADER_PACK_JSON="\"$SHADER_PACK\""
 fi
 
 client_pid=""
@@ -74,7 +75,6 @@ OPTIONS_FILE="$RUN/options.txt"
 printf 'tutorialStep:none\n' >"$OPTIONS_FILE"
 
 if [[ "$SHADER_COMPAT" == "true" ]]; then
-  SHADER_PACK="ComplementaryReimagined_r5.8.1.zip"
   SHADER_SOURCE="$PACK_ROOT/shaderpacks/$SHADER_PACK"
   [[ -f "$SHADER_SOURCE" ]] || { echo "missing shader pack: $SHADER_SOURCE" >&2; exit 1; }
   mkdir -p "$RUN/shaderpacks" "$RUN/config"
@@ -126,14 +126,18 @@ grep -Fq 'TRACES_VISUAL_SERVER_CONFIG devFixture=true maxDistance=32 queue=64 ca
   }
 
 if [[ "$SHADER_COMPAT" == "true" ]]; then
-  grep -Fq 'Using shaderpack: ComplementaryReimagined_r5.8.1.zip' "$log" || {
-    echo "Oculus did not activate the expected Complementary shader pack" >&2
+  grep -Fq "Using shaderpack: $SHADER_PACK" "$log" || {
+    echo "Oculus did not activate the expected Mellow shader pack" >&2
     exit 1
   }
   sleep 3
 fi
 
 DISPLAY="$DISPLAY_VALUE" java -cp "$HELPER" VisualValidationCapture "$OUT" "$log"
+# Xvfb by itself has no window manager to handle Alt+F4. Never kill a client to earn a pass.
+if kill -0 "$client_pid" 2>/dev/null; then
+  DISPLAY="$DISPLAY_VALUE" python3 -B scripts/visual-validation/close_window.py
+fi
 if ! wait_for_visual_exit "$client_pid" "${TRACES_VISUAL_SHUTDOWN_TIMEOUT:-90}"; then
   echo "visual client did not complete a clean shutdown; artifacts retained without a manifest: $OUT" >&2
   exit 1
@@ -141,8 +145,12 @@ fi
 client_pid=""
 
 grep -E 'TRACES_VISUAL_(FIXTURE|READY|DISCONNECTED)|Trace query response' "$log" >"$OUT/readiness.log" || true
-grep -F 'TRACES_GUIDANCE_XP' "$log" >"$OUT/guidance-xp.log" || {
-  echo "following guidance did not award experience" >&2
+if grep -Fq 'TRACES_GUIDANCE_XP' "$log"; then
+  echo "retired guidance still awarded experience" >&2
+  exit 1
+fi
+grep -E 'TRACES_MVP_RENDER .*fieldSurfaces=[1-9][0-9]*$' "$log" >"$OUT/field-draws.log" || {
+  echo "field mesh never submitted visible surfaces" >&2
   exit 1
 }
 if grep -Eiq 'renderer fatal|vertex format|NaN' "$log"; then
@@ -163,8 +171,8 @@ if [[ "$SHADER_COMPAT" == "true" ]]; then
     shader_evidence_args+=(--deps "$TRACES_SHADER_COMPAT_RECEIPT")
   fi
   python3 -B scripts/visual-validation/shader_receipt.py "${shader_evidence_args[@]}"
-  grep -Fq 'ComplementaryReimagined_r5.8.1.zip' "$OUT/client-console.log" || {
-    echo "Complementary shader pack was not observed in the client log" >&2
+  grep -Fq "$SHADER_PACK" "$OUT/client-console.log" || {
+    echo "Mellow shader pack was not observed in the client log" >&2
     exit 1
   }
   if grep -Eiq 'shaderpack failed to load|shader pack.*failed|shader compilation failed|compile failed.*shader|shader.*link failed|could not compile|could not link' "$OUT/client-console.log"; then
@@ -183,7 +191,7 @@ cat >"$OUT/manifest.json" <<EOF
   "fullScreenPostProcessing": false,
   "shaderCompatibility": $SHADER_COMPAT,
   "shaderPack": $SHADER_PACK_JSON,
-  "screenshots": ["01-overlay-off.png", "02-overlay-treatment.png", "03-player-generated-precise-yaw.png", "04-guidance-connected.png", "04b-guidance-followed-xp.png", "05-guidance-disconnected.png", "06-depth-occlusion.png", "07-annotation-editor.png"]
+  "screenshots": ["01-overlay-off.png", "02-overlay-treatment.png", "03-player-generated-fields.png", "04-annotation-on-trail.png", "04b-walked-trail.png", "05-annotation-off-trail.png", "06-depth-occlusion.png", "07-annotation-editor.png"]
 }
 EOF
 printf 'Visual evidence: %s\n' "$OUT"

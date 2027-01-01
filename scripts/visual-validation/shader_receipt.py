@@ -10,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qualification"))
 from receipt import atomic_new_json
 from observation_authority import literal_properties
 
-PACK = "ComplementaryReimagined_r5.8.1.zip"
-EXPECTED = "bc0eb8c1ac515f9f83e97fd2b0e05abcf95e49e200d1b04699e68d8c24ee22d7"
+PACK = "Mellow-v3.5.1.zip"
+EXPECTED = "ae0fcc4aafadda7959c00decf6ba4906dfa4d99c682bf482f4c1fa6de779582b"
 
 
 def evidence_file(path):
